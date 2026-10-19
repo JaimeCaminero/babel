@@ -37,6 +37,7 @@ ASR_CHUNK_SAMPLES = int(STREAM_SAMPLE_RATE * 0.16)
 MAX_SPEAKER_AUDIO_SAMPLES = STREAM_SAMPLE_RATE * 4
 SPEAKER_MODEL_FILENAME = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 MIN_VOICE_RMS = 0.008
+MIN_MONO_TO_CHANNEL_RMS_RATIO = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +73,8 @@ class LiveMicrophoneSession:
         self._stop = Event()
         self._discard = Event()
         self._queue_overrun_reported: set[AudioSource] = set()
-        self._teams_audio_detected = Event()
+        self._teams_signal_below_asr_gate_reported = Event()
+        self._teams_signal_at_asr_gate_reported = Event()
         self._recognizer_factory = recognizer_factory or NeMoStreamingRecognizer
         self._capture_threads: list[Thread] = []
         self._processing_threads: list[Thread] = []
@@ -256,8 +258,28 @@ class LiveMicrophoneSession:
                     rms = float(np.sqrt(np.mean(chunk * chunk)))
                     # The captured silence flag describes one small WASAPI packet,
                     # while this chunk may combine many packets in pending_samples.
-                    has_voice = rms >= MIN_VOICE_RMS
-                    if has_voice:
+                    above_asr_gate = rms >= MIN_VOICE_RMS
+                    if source is AudioSource.TEAMS:
+                        if above_asr_gate:
+                            if not self._teams_signal_at_asr_gate_reported.is_set():
+                                self._teams_signal_at_asr_gate_reported.set()
+                                self._publish(
+                                    SessionEvent(
+                                        "teams_signal_at_asr_gate",
+                                        source=AudioSource.TEAMS,
+                                    )
+                                )
+                        elif rms > 0 and utterance_timestamp is None:
+                            if not self._teams_signal_below_asr_gate_reported.is_set():
+                                self._teams_signal_below_asr_gate_reported.set()
+                                self._publish(
+                                    SessionEvent(
+                                        "teams_signal_below_asr_gate",
+                                        source=AudioSource.TEAMS,
+                                    )
+                                )
+
+                    if above_asr_gate:
                         if utterance_timestamp is None:
                             utterance_timestamp = block.timestamp
                         speaker_audio.append(chunk.copy())
@@ -351,7 +373,21 @@ class LiveMicrophoneSession:
     def _to_mono_float(block: AudioBlock) -> np.ndarray:
         samples = np.frombuffer(block.pcm_s16le, dtype=np.int16)
         if block.channels > 1:
-            samples = samples.reshape(-1, block.channels).astype(np.float32).mean(axis=1)
+            channel_samples = samples.reshape(-1, block.channels).astype(np.float32)
+            channel_rms = np.sqrt(np.mean(channel_samples * channel_samples, axis=0))
+            mono = channel_samples.mean(axis=1)
+            mono_rms = float(np.sqrt(np.mean(mono * mono)))
+            strongest_channel = int(np.argmax(channel_rms))
+            strongest_rms = float(channel_rms[strongest_channel])
+            # Averaging stereo channels can erase a centered voice when a driver
+            # presents the channels with opposite polarity. Fall back to the
+            # stronger channel only when the mono mix loses most of its energy.
+            samples = (
+                channel_samples[:, strongest_channel]
+                if strongest_rms > 0
+                and mono_rms < strongest_rms * MIN_MONO_TO_CHANNEL_RMS_RATIO
+                else mono
+            )
         else:
             samples = samples.astype(np.float32)
         samples /= 32768.0
@@ -365,9 +401,6 @@ class LiveMicrophoneSession:
         self._stop.set()
 
     def _on_teams_audio_block(self, block: AudioBlock) -> None:
-        if not block.is_silence and not self._teams_audio_detected.is_set():
-            self._teams_audio_detected.set()
-            self._publish(SessionEvent("teams_audio_detected", source=AudioSource.TEAMS))
         self._enqueue_audio_block(AudioSource.TEAMS, block)
 
     def _enqueue_audio_block(self, source: AudioSource, block: AudioBlock) -> None:

@@ -81,7 +81,7 @@ class MainWindow(QMainWindow):
         self._models_dir = models_dir
         self._devices: list[InputDevice] = []
         self._session: LiveMicrophoneSession | None = None
-        self._teams_audio_detected = False
+        self._teams_signal_reported = False
         self._degraded_sources: set[AudioSource] = set()
         self._speaker_colors: dict[str, str] = {}
         self._hypothesis_cards: dict[AudioSource, HypothesisCard] = {}
@@ -239,7 +239,7 @@ class MainWindow(QMainWindow):
             return
 
         self._clear_messages()
-        self._teams_audio_detected = False
+        self._teams_signal_reported = False
         self._degraded_sources.clear()
         self._terminal_message = None
         self._active_local_user_name = local_user_name
@@ -283,19 +283,30 @@ class MainWindow(QMainWindow):
             elif event.kind == "waiting_for_audio":
                 self._state_label.setText("Iniciando micrófono y captura aislada de Teams…")
             elif event.kind == "capturing_microphone":
-                if not self._teams_audio_detected:
+                if not self._teams_signal_reported:
                     self._state_label.setText("Micrófono activo; esperando voz de Teams")
             elif event.kind == "capturing_teams":
                 self._teams_status.setText("Teams: process-loopback activo; etiquetas locales")
-                if not self._teams_audio_detected:
+                if not self._teams_signal_reported:
                     self._state_label.setText("Esperando voz de Teams")
-            elif event.kind == "teams_audio_detected":
-                self._teams_audio_detected = True
-                self._teams_status.setText("Teams: audio de llamada recibido")
-                self._teams_detail.setText(
-                    "Babel recibe audio aislado del proceso de Teams. Las etiquetas se estiman por similitud de voz y no son nombres reales; el prototipo puede equivocarse. No se captura el audio de otras aplicaciones."
-                )
-                self._state_label.setText("Audio de Teams detectado; ASR streaming activo")
+            elif event.kind == "teams_signal_below_asr_gate":
+                self._teams_signal_reported = True
+                if AudioSource.TEAMS not in self._degraded_sources:
+                    self._teams_status.setText("Teams: muestras por debajo del gate ASR")
+                    self._teams_detail.setText(
+                        "Babel recibe muestras del proceso de Teams, pero quedan por debajo del nivel RMS y no pasan al ASR. Esto no confirma si contienen voz inteligible. No se captura audio de otras aplicaciones."
+                    )
+                    self._state_label.setText(
+                        "Muestras de Teams bajo el gate; no se envian a ASR"
+                    )
+            elif event.kind == "teams_signal_at_asr_gate":
+                self._teams_signal_reported = True
+                if AudioSource.TEAMS not in self._degraded_sources:
+                    self._teams_status.setText("Teams: bloques por encima del gate ASR")
+                    self._teams_detail.setText(
+                        "Los bloques de Teams alcanzan el nivel RMS configurado y se envian al ASR local. El nivel no confirma voz ni una transcripcion. Las etiquetas acusticas no son nombres reales. No se captura audio de otras aplicaciones."
+                    )
+                    self._state_label.setText("Bloques de Teams enviados al ASR local")
             elif event.kind == "hypothesis" and event.source is not None and event.hypothesis_text:
                 self._upsert_hypothesis(event.source, event.hypothesis_text)
                 if not self._degraded_sources:

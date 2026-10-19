@@ -7,10 +7,10 @@ El ASR del prototipo usa NeMo-Speech.cpp v0.2.0 mediante su C ABI, dentro del pr
 ## Estado comprobado
 
 - La interfaz, selección explícita EN→ES o ES→EN, dos colas y streams de ASR separados, hipótesis provisionales y traducción de resultados confirmados están implementados.
-- 28 pruebas unitarias pasan.
+- La suite `unittest` pasa 32/32 pruebas; incluye pruebas sinteticas del gate de audio y la UI.
 - El adaptador real cargó la DLL NeMo y el modelo Q8_0 en CPU. Con voz sintética de Windows procesada por el código de sesión, Babel obtuvo transcripción y traducción en las dos direcciones, una fuente cada vez. El pipeline admite colas y streams separados para Teams y micrófono, pero la prueba simultánea en una llamada real aún no produjo mensajes.
 - En el clip inglés sintético, la sonda del adaptador midió 80 ms de mediana y 90 ms en p95 por envío de bloque y lectura de resultados, en este PC Intel Core i5-13400F. La cifra no es latencia de extremo a extremo de Teams ni pronóstico para el Core Ultra 7.
-- En una prueba efímera de 10 s, process-loopback recibió señal en 997/997 paquetes de Teams (201805 muestras sobre umbral); no guardó audio. Una sesión integrada de 20 s abrió Teams y el FDUCE, detectó audio de Teams y terminó sin errores ni saturación después de añadir un gate RMS para no inferir sobre silencio. No obtuvo parciales ni mensajes finales en esa ventana, así que falta validar habla real → transcripción → traducción durante una llamada.
+- Una sonda efimera de process-loopback de 10 s observo muestras PCM no nulas en 997/997 paquetes, pero ninguna alcanzo magnitud 262 (aprox. RMS normalizado 0,008); no se confirmo habla. Una sesion integrada anterior de 20 s obtuvo cero hipotesis y cero mensajes finales. No se ha repetido una llamada real despues del ajuste estereo ni se ha validado ASR con voz de Teams.
 - El modelo de embeddings puede mostrar «Participante N» o «Voz sin clasificar». No son nombres de Teams y no separan con fiabilidad cada turno. RF-05, la identificación automática con nombres reales, sigue bloqueada.
 - Esta build corre en CPU. OpenVINO/NPU no está implementado ni medido; la prueba requiere el portátil Core Ultra 7, su SKU y su driver.
 
@@ -72,7 +72,7 @@ $env:BABEL_NEMO_SPEECH_HOME = "C:\ruta\a\NeMoSpeech"
 4. Babel actualiza una tarjeta provisional mientras reconoce. Cuando el ASR confirma el segmento, añade su traducción local. Una pausa de aproximadamente 800 ms permite cerrar una frase; ese ajuste aún requiere probarse en una llamada real.
 5. Pulsa **Detener y descartar** para borrar mensajes y buffers temporales.
 
-Si process-loopback falla, Babel informa del error y se detiene; no pasa a capturar todo el audio del ordenador. El estado «audio de Teams recibido» solo confirma señal de esa fuente, no transcripción. Si una cola se satura, la app avisa de que puede faltar parte de una frase.
+Si process-loopback falla, Babel informa del error y se detiene; no pasa a capturar todo el audio del ordenador. En la interfaz, las muestras bajo el gate RMS aparecen como senal baja y no se envian al ASR; los bloques sobre el gate se envian al ASR local. Ninguno de esos estados confirma que haya voz inteligible. Si una cola se satura, la app avisa de que puede faltar parte de una frase.
 
 Para comprobar únicamente que Teams entrega señal aislada, hay una sonda que cuenta paquetes y no guarda audio:
 

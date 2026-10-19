@@ -81,8 +81,13 @@ def make_session(direction: TranslationDirection = TranslationDirection.ENGLISH_
     )
 
 
-def audio_block(timestamp: float, *, discontinuity: bool = False) -> AudioBlock:
-    pcm = np.full(2560, 2200, dtype=np.int16).tobytes()
+def audio_block(
+    timestamp: float,
+    *,
+    discontinuity: bool = False,
+    amplitude: int = 2200,
+) -> AudioBlock:
+    pcm = np.full(2560, amplitude, dtype=np.int16).tobytes()
     return AudioBlock(
         timestamp=timestamp,
         sample_rate=16000,
@@ -93,6 +98,36 @@ def audio_block(timestamp: float, *, discontinuity: bool = False) -> AudioBlock:
 
 
 class LiveSessionAudioRoutingTests(unittest.TestCase):
+    def test_stereo_downmix_preserves_audio_when_channels_cancel_each_other(self) -> None:
+        session = make_session()
+        left = np.full(2560, 12000, dtype=np.int16)
+        right = -left
+        block = AudioBlock(
+            timestamp=1.0,
+            sample_rate=16000,
+            channels=2,
+            pcm_s16le=np.column_stack((left, right)).reshape(-1).tobytes(),
+        )
+
+        mono = session._to_mono_float(block)
+
+        self.assertGreater(float(np.sqrt(np.mean(mono * mono))), 0.3)
+
+    def test_stereo_downmix_averages_channels_when_they_do_not_cancel(self) -> None:
+        session = make_session()
+        left = np.full(2560, 4000, dtype=np.int16)
+        right = np.full(2560, 8000, dtype=np.int16)
+        block = AudioBlock(
+            timestamp=1.0,
+            sample_rate=16000,
+            channels=2,
+            pcm_s16le=np.column_stack((left, right)).reshape(-1).tobytes(),
+        )
+
+        mono = session._to_mono_float(block)
+
+        self.assertAlmostEqual(float(np.mean(mono)), 6000 / 32768, places=6)
+
     def test_teams_blocks_stay_in_the_remote_queue(self) -> None:
         session = make_session()
         block = audio_block(1.0)
@@ -101,7 +136,53 @@ class LiveSessionAudioRoutingTests(unittest.TestCase):
 
         self.assertIs(session._teams_audio_blocks.get_nowait(), block)
         self.assertTrue(session._microphone_audio_blocks.empty())
-        self.assertEqual(session.events.get_nowait().kind, "teams_audio_detected")
+        self.assertTrue(session.events.empty())
+
+    def test_teams_signal_below_gate_is_reported_and_skipped_until_gate_crosses(self) -> None:
+        session = make_session()
+        recognizer = _Recognizer()
+        translator = _Translator()
+        worker = Thread(
+            target=session._consume_source,
+            args=(AudioSource.TEAMS, recognizer, translator, None),
+            daemon=True,
+        )
+        worker.start()
+        try:
+            session._on_teams_audio_block(audio_block(1.0, amplitude=100))
+            session._on_teams_audio_block(audio_block(1.16, amplitude=100))
+
+            events = [session.events.get(timeout=1)]
+            self.assertEqual(events[0].kind, "teams_signal_below_asr_gate")
+            self.assertIs(events[0].source, AudioSource.TEAMS)
+            self.assertFalse(recognizer.streams[0].pushed.wait(timeout=0.05))
+
+            for index in range(3):
+                session._on_teams_audio_block(audio_block(2.0 + index * 0.16))
+
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    event = session.events.get(timeout=0.05)
+                except Exception:
+                    continue
+                events.append(event)
+                if event.kind == "message":
+                    break
+
+            self.assertTrue(recognizer.streams[0].pushed.is_set())
+            self.assertEqual(
+                [event.kind for event in events].count("teams_signal_below_asr_gate"), 1
+            )
+            at_gate = [
+                event for event in events if event.kind == "teams_signal_at_asr_gate"
+            ]
+            self.assertEqual(len(at_gate), 1)
+            self.assertIs(at_gate[0].source, AudioSource.TEAMS)
+            self.assertIn("message", [event.kind for event in events])
+        finally:
+            session._stop.set()
+            worker.join(timeout=1)
 
     def test_partial_hypotheses_update_and_only_final_text_is_translated(self) -> None:
         session = make_session()
@@ -228,8 +309,9 @@ class LiveSessionAudioRoutingTests(unittest.TestCase):
         queued = session._teams_audio_blocks.get_nowait()
         self.assertEqual(queued.timestamp, 3.0)
         self.assertTrue(queued.discontinuity)
-        self.assertEqual(session.events.get_nowait().kind, "teams_audio_detected")
-        self.assertEqual(session.events.get_nowait().kind, "audio_queue_overrun")
+        event = session.events.get_nowait()
+        self.assertEqual(event.kind, "audio_queue_overrun")
+        self.assertTrue(session.events.empty())
 
 
 if __name__ == "__main__":

@@ -39,23 +39,44 @@ class MainWindowStatusTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_late_microphone_started_event_does_not_erase_teams_detection(self) -> None:
+    def test_late_microphone_started_event_does_not_erase_teams_gate_state(self) -> None:
         with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
             window = MainWindow(Path(".models"))
         session = _FakeSession()
         window._session = session  # type: ignore[assignment]
         session.events.put(SessionEvent("capturing_teams"))
-        session.events.put(SessionEvent("teams_audio_detected"))
+        session.events.put(SessionEvent("teams_signal_at_asr_gate", source=AudioSource.TEAMS))
         # The two capture threads can publish their started events in either order.
         session.events.put(SessionEvent("capturing_microphone"))
 
         window._poll_events()
 
-        self.assertEqual(window._teams_status.text(), "Teams: audio de llamada recibido")
+        self.assertEqual(window._teams_status.text(), "Teams: bloques por encima del gate ASR")
         self.assertEqual(
             window._state_label.text(),
-            "Audio de Teams detectado; ASR streaming activo",
+            "Bloques de Teams enviados al ASR local",
         )
+        self.assertNotIn("voz detectada", window._teams_detail.text().lower())
+        window._session = None
+        window.close()
+
+    def test_late_microphone_started_event_does_not_erase_low_teams_gate_state(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        session.events.put(SessionEvent("capturing_teams"))
+        session.events.put(SessionEvent("teams_signal_below_asr_gate", source=AudioSource.TEAMS))
+        session.events.put(SessionEvent("capturing_microphone"))
+
+        window._poll_events()
+
+        self.assertEqual(window._teams_status.text(), "Teams: muestras por debajo del gate ASR")
+        self.assertEqual(
+            window._state_label.text(),
+            "Muestras de Teams bajo el gate; no se envian a ASR",
+        )
+        self.assertNotIn("voz detectada", window._state_label.text().lower())
         window._session = None
         window.close()
 
