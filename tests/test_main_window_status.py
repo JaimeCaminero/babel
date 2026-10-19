@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import os
+import queue
+from datetime import datetime, timedelta
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication, QLabel
+
+from babel.adapters.audio.windows.wasapi_microphone import InputDevice
+from babel.application.live_microphone import SessionEvent
+from babel.domain.types import AudioSource, TranscriptMessage, TranslationDirection
+from babel.ui.main_window import MainWindow, MessageCard
+
+
+class _FakeSession:
+    def __init__(self, **kwargs) -> None:
+        self.events: queue.Queue[SessionEvent] = queue.Queue()
+        self.kwargs = kwargs
+        self.started = False
+        self.stopped = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def stop_and_discard(self) -> None:
+        self.stopped = True
+
+    def wait_until_stopped(self, timeout: float | None = None) -> bool:
+        return True
+
+
+class MainWindowStatusTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_late_microphone_started_event_does_not_erase_teams_detection(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        session.events.put(SessionEvent("capturing_teams"))
+        session.events.put(SessionEvent("teams_audio_detected"))
+        # The two capture threads can publish their started events in either order.
+        session.events.put(SessionEvent("capturing_microphone"))
+
+        window._poll_events()
+
+        self.assertEqual(window._teams_status.text(), "Teams: audio de llamada recibido")
+        self.assertEqual(
+            window._state_label.text(),
+            "Audio de Teams detectado; ASR streaming activo",
+        )
+        window._session = None
+        window.close()
+
+    def _window_with_microphone(self) -> MainWindow:
+        with patch(
+            "babel.ui.main_window.list_wasapi_microphones",
+            return_value=[InputDevice(3, "Test mic", 1, 16000)],
+        ):
+            return MainWindow(Path(".models"))
+
+    def _select_required_options(self, window: MainWindow) -> None:
+        window._device_combo.setCurrentIndex(window._device_combo.findData(3))
+        window._direction_combo.setCurrentIndex(
+            window._direction_combo.findData(TranslationDirection.ENGLISH_TO_SPANISH.value)
+        )
+
+    def test_start_requires_a_session_only_local_name(self) -> None:
+        window = self._window_with_microphone()
+        self._select_required_options(window)
+        with patch("babel.ui.main_window.LiveMicrophoneSession") as session_factory:
+            window._start_session()
+
+        session_factory.assert_not_called()
+        self.assertIn("Escribe tu nombre", window._state_label.text())
+        window.close()
+
+    def test_start_passes_local_name_and_stop_clears_it(self) -> None:
+        window = self._window_with_microphone()
+        self._select_required_options(window)
+        window._user_name_input.setText("Jaime")
+        with patch("babel.ui.main_window.LiveMicrophoneSession", _FakeSession):
+            window._start_session()
+            session = window._session
+            self.assertIsInstance(session, _FakeSession)
+            assert isinstance(session, _FakeSession)
+            self.assertEqual(session.kwargs["local_user_name"], "Jaime")
+            self.assertTrue(session.started)
+            window._stop_session()
+
+        self.assertTrue(session.stopped)
+        self.assertEqual(window._user_name_input.text(), "")
+        window.close()
+
+    def test_close_discards_session_and_clears_local_name(self) -> None:
+        window = self._window_with_microphone()
+        self._select_required_options(window)
+        window._user_name_input.setText("Jaime")
+        with patch("babel.ui.main_window.LiveMicrophoneSession", _FakeSession):
+            window._start_session()
+            session = window._session
+            self.assertIsInstance(session, _FakeSession)
+            assert isinstance(session, _FakeSession)
+            window.close()
+
+        self.assertTrue(session.stopped)
+        self.assertEqual(window._user_name_input.text(), "")
+
+    def test_speaker_color_is_stable_until_session_messages_are_cleared(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+
+        first_color = window._color_for_speaker("Participante 1")
+        self.assertEqual(window._color_for_speaker("Participante 1"), first_color)
+        self.assertNotEqual(window._color_for_speaker("Participante 2"), first_color)
+        window._clear_messages()
+        self.assertEqual(window._color_for_speaker("Participante 1"), first_color)
+        window.close()
+
+    def test_partial_hypothesis_updates_one_card_and_final_clears_it(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        window._active_local_user_name = "Jaime"
+
+        window._upsert_hypothesis(AudioSource.LOCAL_MICROPHONE, "hello")
+        card = window._hypothesis_cards[AudioSource.LOCAL_MICROPHONE]
+        window._upsert_hypothesis(AudioSource.LOCAL_MICROPHONE, "hello there")
+
+        self.assertIs(window._hypothesis_cards[AudioSource.LOCAL_MICROPHONE], card)
+        self.assertEqual(card._text.text(), "hello there")
+        self.assertEqual(window._chat_layout.count(), 2)
+        window._remove_hypothesis(AudioSource.LOCAL_MICROPHONE)
+        window._add_message(
+            TranscriptMessage(
+                source=AudioSource.LOCAL_MICROPHONE,
+                original_text="hello there",
+                translated_text="hola",
+                local_user_name="Jaime",
+            )
+        )
+        self.assertEqual(window._chat_layout.count(), 2)
+        self.assertEqual(window._message_count.text(), "1 mensajes")
+        window.close()
+
+    def test_message_card_displays_source_separately_from_speaker_label(self) -> None:
+        local_message = TranscriptMessage(
+            source=AudioSource.LOCAL_MICROPHONE,
+            original_text="hello",
+            translated_text="hola",
+            local_user_name="Jaime",
+        )
+        remote_message = TranscriptMessage(
+            source=AudioSource.TEAMS,
+            original_text="hello",
+            translated_text="hola",
+            speaker_label="Participante 1",
+        )
+        local_card = MessageCard(local_message, "#edf5f8")
+        remote_card = MessageCard(remote_message, "#f1eafa")
+        local_header = local_card.findChild(QLabel, "messageSource")
+        remote_header = remote_card.findChild(QLabel, "messageSource")
+
+        self.assertIn("Jaime · Micrófono ·", local_header.text())
+        self.assertIn("Participante 1 · Teams ·", remote_header.text())
+
+    def test_confirmed_messages_are_inserted_in_timestamp_order(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        later = datetime(2026, 10, 20, 12, 0, 2)
+        earlier = later - timedelta(seconds=1)
+
+        window._add_message(
+            TranscriptMessage(
+                source=AudioSource.LOCAL_MICROPHONE,
+                original_text="later",
+                translated_text="más tarde",
+                local_user_name="Jaime",
+                timestamp=later,
+            )
+        )
+        window._add_message(
+            TranscriptMessage(
+                source=AudioSource.TEAMS,
+                original_text="earlier",
+                translated_text="antes",
+                speaker_label="Participante 1",
+                timestamp=earlier,
+            )
+        )
+
+        cards = []
+        for index in range(window._chat_layout.count()):
+            widget = window._chat_layout.itemAt(index).widget()
+            if widget is not None and widget.objectName() == "messageCard":
+                cards.append(widget)
+        texts = [card.findChild(QLabel, "messageOriginal").text() for card in cards]
+
+        self.assertEqual(texts, ["earlier", "later"])
+        window.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

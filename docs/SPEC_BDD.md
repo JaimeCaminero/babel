@@ -1,0 +1,401 @@
+# Babel — especificación BDD del primer MVP
+
+**Fecha:** 2026-10-20 · **Versión:** 0.6 · **Fuente:** `docs/SPEC_SDD.md` y `AGENTS.md`.
+
+## 1. Regla de aceptación
+
+Los escenarios describen resultados observables, no una implementación. RF-05 (identidad real de Teams) no se considera satisfecho si Babel no muestra junto a cada mensaje remoto el nombre real, resuelto automáticamente y correlacionado de forma fiable por una vía pública y soportada sin bot. Audio de Teams ausente o falta de nombre/correlación hace fallar RF-05; etiquetas anónimas, estimaciones y asignación manual tampoco lo satisfacen. El fallback autorizado por RF-08 permite probar el flujo con etiquetas acústicas pseudónimas para voces remotas y el nombre configurado para el micrófono si ambas capturas se han validado por separado; nunca se presenta como identidad real ni como cumplimiento de RF-05. No se inventan idiomas, modelos ni umbrales de rendimiento.
+
+La viabilidad de la identidad está bloqueada hasta una prueba con Teams real (DEC-03). El usuario autorizó el fallback de RF-08: nombre configurado para el micrófono y etiquetas acústicas visibles como «Participante 1» para voces remotas. Este fallback permite probar el flujo si las capturas se validan, pero no equivale a nombres reales ni satisface RF-05. La captura de Teams y del micrófono también sigue pendiente de validación con clientes y dispositivos objetivo (DEC-02, DEC-07). Un prototipo o una prueba de interfaz puede acreditar solo los escenarios independientes que realmente ejecute; no demuestra por sí mismo que una llamada real esté resuelta.
+
+## 2. Escenarios de aceptación
+
+### BDD-01 — Inicio pasa a espera al iniciar una sesión
+
+**Requisitos:** RF-01.
+
+```gherkin
+Dado que Babel está en Inicio
+Cuando el usuario pulsa Iniciar (Play)
+Entonces Babel muestra la vista de sesión activa
+Y muestra un estado visible de preparación y después de espera/captura
+Y cuando detecta audio de Teams conserva ese estado aunque llegue después la notificación de inicio del micrófono
+Y permite detener la sesión
+```
+
+**Resultado:** pasa solo si los controles y estados son observables; entrar en espera no afirma que se haya conectado a Teams.
+
+### BDD-02 — Teams y micrófono se conservan como orígenes distintos
+
+**Requisitos:** RF-02, RNF-02.
+
+```gherkin
+Dado que están disponibles el proceso de Teams y el micrófono seleccionado
+Cuando ambos producen audio durante una sesión
+Entonces Babel mantiene cada bloque asociado a su origen, Teams o micrófono
+Y el flujo mostrado conserva la procedencia de cada segmento
+Y cada mensaje indica visualmente «Teams» o «Micrófono» además de su etiqueta o nombre
+Y la captura del micrófono no se presenta como audio remoto de Teams
+```
+
+**Estado observado:** la UI arranca en modo offscreen con dos entradas WASAPI y dos direcciones de idioma disponibles. Una prueba de process-loopback obtuvo señal en 997/997 paquetes (201805 muestras sobre el umbral) durante 10 s. En una sesión integrada de 20 s se iniciaron el capturador de Teams y FDUCE y se detectó señal; tras incorporar el gate RMS no hubo errores ni saturación. La UI recibió 0 hipótesis y 0 finales. Por ello, se verificó parcialmente la inicialización/captura de señal, pero BDD-02 no pasa todavía el recorrido completo de segmentos diferenciados.
+
+**Resultado:** para pasar, ambos orígenes deben producir segmentos distinguibles en el flujo; la señal del micrófono no se presume idéntica al audio que Teams transmite. Estas sondas no demuestran captura de voz de llamada hasta ASR ni aislamiento frente a otra aplicación.
+
+### BDD-03 — El audio de otras aplicaciones queda excluido
+
+**Requisitos:** RF-02, RF-03, DEC-02, DEC-07.
+
+```gherkin
+Dado que Teams reproduce audio y otra aplicación reproduce sonido a la vez
+Cuando Babel captura la sesión
+Entonces la fuente remota de Babel contiene únicamente audio renderizado por Teams
+Y no contiene el sonido de la otra aplicación
+```
+
+**Resultado:** una prueba con salida global del endpoint no pasa este escenario, aunque produzca audio reconocible. No se ha verificado reproducción simultánea de otra aplicación para demostrar exclusión; la señal process-loopback observada por sí sola no completa BDD-03.
+
+### BDD-04 — Si process-loopback no puede capturar Teams, Babel informa el error
+
+**Requisitos:** RF-01, RF-02, RF-03.
+
+```gherkin
+Dado que la captura aislada por proceso no está disponible, no encuentra el proceso de Teams o falla
+Cuando Babel intenta iniciar la fuente de Teams
+Entonces muestra un estado de error comprensible para el usuario
+Y no inicia ni cambia silenciosamente a la captura global del endpoint de salida
+Y no presenta la sesión como si estuviera recibiendo audio de Teams
+```
+
+**Resultado:** cualquier fallback global silencioso o mensaje de captura activa sin audio aislado hace fallar el escenario.
+
+### BDD-05 — Los segmentos reconocidos muestran original, traducción y procedencia
+
+**Requisitos:** RF-04, RNF-01.
+
+```gherkin
+Dado que hay una sesión activa y entra audio por una fuente aprobada
+Y el usuario ha seleccionado español→inglés o inglés→español en el desplegable de la sesión
+Cuando Babel confirma un segmento reconocido y su traducción local
+Entonces muestra el texto original y la traducción juntos en la sesión activa
+Y usa el idioma de entrada y el modelo de traducción que corresponden a la dirección seleccionada
+Y mantiene el orden temporal y la procedencia del segmento
+Y no presenta una hipótesis provisional como traducción definitiva
+```
+
+**Resultado:** la UI ofrece las dos direcciones y el pipeline Babel/MT pasó un smoke efímero con TTS sintético EN→ES y ES→EN. Esto verifica el recorrido sintético reportado, no la calidad con voz de reunión ni que una llamada real haya completado ASR→MT. No se han aprobado umbrales de latencia/precisión.
+
+### BDD-06 — Cada mensaje remoto tiene identidad real automática de Teams
+
+**Requisitos:** RF-05, DEC-03.
+
+```gherkin
+Dado que un segmento remoto de una llamada real ha sido transcrito
+Cuando Babel lo presenta como mensaje
+Entonces muestra el nombre real del participante de Teams
+Y ese nombre procede de una vía pública y soportada sin bot
+Y la asociación del participante con el tramo de audio es fiable
+```
+
+```gherkin
+Dado que un segmento remoto fue transcrito pero no hay correlación fiable con una identidad
+Cuando Babel va a presentarlo
+Entonces no muestra ni infiere un nombre real de Teams
+Y, solo si se usa el fallback RF-08, puede mostrar «Participante N» o «Voz sin clasificar» como atribución acústica explícitamente pseudónima
+Y comunica que la identidad real de Teams no está disponible o verificada
+Y no cuenta el segmento como identidad resuelta para RF-05
+```
+
+**Resultado:** **BLOCKED**. La revisión documental disponible es parcial y no demuestra una vía de identidad en tiempo real:
+
+- `registerSpeakingStateChangeHandler` de [TeamsJS Meeting](https://learn.microsoft.com/en-us/javascript/api/@microsoft/teams-js/microsoftteams.meeting?view=msteams-client-js-latest) informa un booleano de detección de voz; no indica qué persona habla.
+- [Get participant](https://learn.microsoft.com/en-us/microsoftteams/platform/apps-in-teams-meetings/meeting-apps-apis#get-participant-api) necesita que la aplicación ya conozca `meetingId` y `participantId`; no crea la relación entre un tramo del audio local mezclado y ese participante.
+- La documentación [RSC de Teams](https://learn.microsoft.com/en-us/microsoftteams/platform/graph-api/rsc/resource-specific-consent) marca `OnlineMeetingActiveSpeaker.Read.Chat` y `OnlineMeetingAudioVideo.Stream.Chat` como permisos delegados `Supported`. La revisión oficial específica no encontró un método o endpoint público consumible que use esos permisos para obtener IDs/turnos o pistas individuales sincronizables con process-loopback. Que el permiso figure como `Supported` no demuestra que esa operación exista ni satisface la aceptación.
+- Se evaluó `meeting.getMeetingDetailsVerbose()` en las [calling tabs de Teams](https://learn.microsoft.com/en-us/microsoftteams/platform/apps-in-teams-meetings/build-tabs-for-calling). Es un candidato oficial para una tab de llamadas de alcance personal en llamadas PSTN y llamadas 1:1 Teams-a-Teams en cliente de escritorio/web; no admite Teams meetings. Requiere TeamsJS, los permisos RSC `OnlineMeetingParticipant.Read.Chat` y `OnlineMeeting.ReadBasic.Chat`, y que un administrador fije la tab. Devuelve datos de llamada como `callID`, `conversation.id`, organizador e IDs del caller basados en email/teléfono, pero no `participantId` ni nombre del participante, eventos de active speaker, audio o marcas de tiempo por turno. Por tanto, no proporciona los datos para correlacionar una voz con una persona y no alcanza RF-05. Además, para crear Teams apps se requiere una cuenta Microsoft 365 de trabajo o escuela; no es utilizable con la cuenta MSA personal actual de Jaime. Esta limitación de la app no demuestra incompatibilidad general de RSC con cuentas personales: no se ha probado una app RSC en Teams personal. El candidato no justifica instalar/fijar la tab ni conceder consentimiento para T-25.
+- El sondeo local autorizado del ZIP concreto en una llamada 1:1 (detalle en [docs/FEASIBILITY.md](FEASIBILITY.md)): `identity.py` resuelve solo al propietario local; `call_log_watcher.py` sigue el ciclo de vida, pero no se conecta al daemon; y la rutina de IndexedDB no pudo enlazar el `callId` activo con un participante o turno. Esto muestra que ese ZIP no aporta el enlace necesario. La lectura de archivos locales no es una API soportada ni una prueba de RSC. No se expusieron datos privados; las copias temporales se eliminaron; `TeamsSender`/Meeting Hub quedaron sin uso y no se enviaron datos a Meeting Hub. El resultado no demuestra imposibilidad general.
+- [Microsoft Graph onlineMeeting](https://learn.microsoft.com/en-us/graph/api/resources/onlinemeeting?view=graph-rest-1.0), Graph roster y `Get participant` no documentan pistas individuales de hablante que correlacionen el audio local mezclado; `Get participant` requiere además un `participantId` ya conocido.
+- [Graph get callTranscript](https://learn.microsoft.com/en-us/graph/api/calltranscript-get?view=graph-rest-1.0) puede devolver VTT con marcas de tiempo y etiquetas de hablante si Teams generó una transcripción y está permitida la atribución. Depende de la transcripción de Teams y del acceso a Graph, no documenta un flujo local en vivo correlacionado con process-loopback y no está soportado para cuentas Microsoft personales. Acceder a esa transcripción por Graph tampoco cumple el procesamiento exclusivamente local aprobado; no es una solución aceptada sin una decisión explícita que cambie ese límite.
+
+Esta evidencia no demuestra que toda vía sin bot sea imposible, pero tampoco desbloquea el requisito. La prueba T-25 está bloqueada antes de instalación y consentimiento porque aún falta identificar la operación pública que se debe probar. No se solicita instalar una app ni conceder permisos a ciegas, y esos pasos o un manifiesto con permisos no cuentan como aceptación. Tampoco se ha probado una app RSC en una cuenta personal de Teams; esa compatibilidad sigue pendiente y no se afirma que sea incompatible.
+
+Hasta una prueba reproducible en Teams real que obtenga nombre/ID y correlacione de forma fiable cada tramo, RF-05 sigue **BLOCKED**. Babel no inventa ni muestra un nombre real de Teams, y el fallback acústico autorizado en BDD-10 no se presenta como identidad real ni como cumplimiento de RF-05. La aceptación de nombres reales **falla** mientras falte la identidad fiable; la aceptación de una llamada real también requiere audio aislado de Teams.
+
+### BDD-07 — Detener descarta los datos de la sesión
+
+**Requisitos:** RF-01, RF-06, RF-07, DEC-04, DEC-15.
+
+```gherkin
+Dado que la sesión activa contiene audio, mensajes, el nombre configurado del micrófono, etiquetas acústicas y estado incremental/hipótesis parciales del ASR en memoria
+Cuando el usuario detiene la sesión
+Entonces Babel detiene las fuentes de captura y descarta audio, transcripciones, traducciones, el estado incremental/hipótesis parciales del ASR, el nombre configurado y las etiquetas acústicas
+Y esos datos no quedan disponibles como historial ni se escriben en disco, logs, temporales o telemetría
+```
+
+**Resultado:** pasa si la sesión termina y sus datos no pueden recuperarse en la interfaz o en archivos de Babel.
+
+### BDD-08 — Cerrar Babel descarta los datos temporales
+
+**Requisitos:** RF-06, RF-07, DEC-04, DEC-15.
+
+```gherkin
+Dado que existe una sesión activa con audio, mensajes, estado incremental/hipótesis parciales del ASR, nombre local y etiquetas acústicas temporales en memoria
+Cuando el usuario cierra Babel
+Entonces Babel detiene la captura y descarta el audio, las transcripciones, las traducciones, el estado incremental/hipótesis parciales del ASR, el nombre local y las etiquetas de esa sesión
+Y no deja contenido ni metadatos del fallback guardados en disco, logs, temporales o telemetría
+```
+
+**Resultado:** pasa si el cierre no deja contenido de sesión recuperable.
+
+### BDD-09 — No existe historial persistente en el MVP
+
+**Requisitos:** RF-06, RF-07, DEC-04.
+
+```gherkin
+Dado que el usuario ha detenido o cerrado una sesión
+Cuando vuelve a abrir Babel
+Entonces no encuentra una lista de sesiones anteriores ni puede reabrir la conversación
+Y Babel no ha creado una base de datos ni guardado un historial de la sesión
+```
+
+**Resultado:** la ausencia de historial es el comportamiento aceptado en este sprint; su incorporación requiere otra especificación aprobada.
+
+### BDD-10 — Fallback local de hablantes, separado de la identidad de Teams
+
+**Requisitos:** RF-02, RF-05, RF-06, RF-08, DEC-02, DEC-03, DEC-10.
+
+```gherkin
+Dado que el usuario inició una sesión desde Inicio
+Y RF-05 sigue bloqueado
+Y el usuario configuró el nombre para la fuente de micrófono en esta sesión
+Y la captura de Teams process-loopback y la del micrófono se validaron por separado
+Y ambas fuentes están capturando por separado
+Cuando llegan turnos de voz remota y voz del micrófono durante la sesión
+Entonces cada mensaje remoto derivado de una ventana ASR aceptada intenta mostrar una etiqueta acústica local como «Participante 1» o «Participante 2»
+Y los mensajes de la fuente local muestran el nombre configurado por el usuario
+Y el color de cada tarjeta se mantiene estable para la misma etiqueta durante esa sesión
+Y cada mensaje conserva si procede de Teams o del micrófono
+Y la interfaz no presenta las etiquetas acústicas ni el nombre local como nombres reales obtenidos de Teams
+Y este fallback no marca RF-05 como satisfecho
+```
+
+```gherkin
+Dado que Babel procesa ventanas remotas de voz de cuatro segundos
+Cuando una ventana contiene una voz con embedding suficientemente distinto de los grupos existentes
+Entonces el primer grupo aceptado se etiqueta «Participante 1» y los siguientes grupos nuevos reciben el siguiente número
+Y si la comparación queda en la zona ambigua o la ventana es demasiado corta o silenciosa, muestra «Voz sin clasificar»
+Y las etiquetas se reinician al comenzar otra sesión
+```
+
+```gherkin
+Dado que una voz remota puede seguirse como la misma agrupación acústica en varios turnos de esta sesión
+Cuando Babel vuelve a reconocer esa agrupación
+Entonces reutiliza la misma etiqueta «Participante N» mientras la agrupación se mantenga estable
+Y no afirma que esa etiqueta identifique a la persona real de Teams
+```
+
+```gherkin
+Dado que hay voces remotas solapadas o una atribución acústica ambigua
+Cuando Babel no puede separar o seguir con fiabilidad el turno
+Entonces muestra «Voz sin clasificar» para la atribución de ese turno
+Y conserva su procedencia remota de Teams
+Y no fuerza una etiqueta «Participante N» ni un nombre real
+```
+
+**Resultado:** el nombre configurado, las etiquetas pseudónimas y «Voz sin clasificar» son metadatos locales y efímeros de la sesión. El prototipo usa embeddings de voz y agrupación por similitud coseno sobre ventanas de cuatro segundos; puede mezclar dos turnos si cambia el hablante dentro de una ventana, separar una voz en más de un grupo o confundir voces parecidas. Los umbrales son provisionales y no se afirma precisión, estabilidad absoluta ni latencia medidas. El escenario no identifica a participantes reales ni desbloquea BDD-06/RF-05.
+
+**Comportamiento del prototipo:** la primera agrupación aceptada recibe «Participante 1» y cada agrupación nueva el siguiente número; una vez asignado, el grupo usa un centroide de embeddings de la sesión para intentar reutilizar la etiqueta. No se renumeran etiquetas ya emitidas. Si la similitud cae en una zona intermedia, la salida es «Voz sin clasificar». El nombre local se escribe en un campo antes de iniciar y se borra al detener o cerrar. Las tarjetas usan un color estable por etiqueta durante la sesión y el mapa de colores se borra con los mensajes. El prototipo no tiene una acción para corregir una etiqueta y un cambio acústico puede crear otra agrupación.
+
+### BDD-11 — El audio recibido se distingue del texto aún no reconocido
+
+**Requisitos:** RF-09, RNF-02, RNF-06.
+
+```gherkin
+Dado que una fuente aprobada está recibiendo audio durante una sesión
+Y el reconocimiento o una etapa posterior todavía no ha producido un resultado
+Cuando el pipeline acumula retraso
+Entonces la interfaz distingue el audio recibido o pendiente del texto reconocido
+Y muestra el estado degradado y la fuente o etapa afectada cuando se conoce
+Y no presenta audio pendiente como transcripción ni como traducción confirmada
+Y solo muestra texto y traducción cuando esas etapas hayan producido resultados
+```
+
+**Resultado:** pasa si el usuario puede distinguir recepción de audio de reconocimiento y traducción completados. No fija un umbral de latencia ni demuestra ASR en una llamada real de Teams; esa ruta sigue pendiente de validación.
+
+### BDD-12 — La saturación conserva audio reciente y marca la discontinuidad
+
+**Requisitos:** RF-09, RNF-02, RNF-06, DEC-12, DEC-15.
+
+**Estado:** comportamiento objetivo provisional para esta build según DEC-12. No es un requisito de producto confirmado por el usuario y puede cambiar tras revisar el comportamiento y las mediciones.
+
+```gherkin
+Dado que el pipeline incremental NeMo-Speech.cpp está procesando audio de una fuente
+Y la cola acotada de esa fuente está llena
+Y siguen llegando bloques de audio
+Cuando Babel aplica la política provisional de esta build
+Entonces descarta bloques antiguos que aún estaban pendientes y conserva los más recientes
+Y marca visiblemente la discontinuidad e identifica la fuente o etapa afectada
+Y muestra un aviso claro de que se perdió audio y podrían faltar frases
+Y mantiene la sesión activa con estado degradado
+Y no afirma que la captura o transcripción haya sido continua o sin pérdidas
+Y diferencia el audio recibido del texto que el reconocimiento haya podido producir
+Y no incluye el contenido del audio ni de los mensajes en el aviso, logs o telemetría
+```
+
+**Resultado:** para esta build, DEC-12 establece provisionalmente conservar audio reciente, descartar bloques antiguos pendientes, marcar la discontinuidad con un aviso visible y mantener activa la sesión. La propuesta es reversible y el usuario aún no la ha confirmado como requisito de producto. Puede perderse parte de una frase; no se garantiza conservación completa ni se fija un umbral de latencia. La sesión integrada observada no se saturó, así que esta conducta todavía requiere una prueba específica de cola llena.
+
+### BDD-13 — Un error del pipeline no se presenta como reconocimiento correcto
+
+**Requisitos:** RF-09, RNF-02, RNF-06, DEC-15.
+
+```gherkin
+Dado que el prototipo NeMo-Speech.cpp recibe audio de una fuente
+Cuando falla VAD, ASR (incluida la carga/inicialización del C ABI o modelo NeMo), atribución de hablante o traducción
+Entonces Babel muestra un error comprensible e identifica la etapa afectada cuando se conoce
+Y distingue el audio recibido del texto realmente reconocido y de la traducción realmente producida
+Y no inventa ni presenta como correcto el texto, la traducción o la atribución que falló
+Y muestra el estado resultante de la fuente y de la sesión, sin ocultar una pausa o detención
+Y no registra contenido de audio o texto en el error, logs, temporales o telemetría
+```
+
+**Resultado:** pasa si el estado observable refleja qué etapa falló y qué sigue activo o detenido. La sesión integrada de 20 s no tuvo errores, pero tampoco ejercitó el manejo de errores; este escenario no decide la política de recuperación ni de cola pendiente, no establece métricas y no valida ASR con una llamada real de Teams.
+
+### BDD-14 — Solo se declara la ruta NPU cuando el modelo ejecuta realmente en NPU
+
+**Requisitos:** RNF-01, RNF-04, DEC-13, DEC-14.
+
+```gherkin
+Dado que se conoce el modelo exacto de CPU/NPU, el controlador y la versión de OpenVINO
+Y existe un candidato ASR modular documentado que puede probarse con esa combinación
+Cuando se ejecuta el encoder asignado a Intel NPU y los componentes pequeños asignados a CPU, sin usar GPU dedicada
+Entonces el registro de ejecución identifica el dispositivo real utilizado por cada componente
+Y solo etiqueta la ejecución como NPU+CPU si existe evidencia de que el encoder se ejecutó en la Intel NPU
+Y no usa Ollama ni Whisper como motor de la ruta evaluada
+Y conserva el procesamiento local
+```
+
+```gherkin
+Dado que OpenVINO no admite la NPU, falla su inicialización o no se puede confirmar el dispositivo de ejecución
+Cuando Babel intenta ejecutar la ruta evaluada
+Entonces informa que la prueba NPU falló o no está disponible
+Y no presenta una ejecución solo en CPU como resultado NPU+CPU
+Y no cambia silenciosamente a CPU como fallback de esa prueba
+Y puede ejecutar la referencia CPU por separado, identificándola explícitamente como tal
+```
+
+**Resultado:** la configuración del proveedor o del dispositivo, por sí sola, no demuestra ejecución NPU. El usuario indicó que el portátil es Intel Core Ultra; el SKU/generación exactos, driver, modelo y evidencia de ejecución siguen pendientes. No se afirma aceleración sin esa evidencia.
+
+### BDD-15 — La comparación CPU y NPU registra latencia fría y caliente y calidad
+
+**Requisitos:** RNF-01, RNF-04, RNF-06, DEC-13, DEC-14.
+
+```gherkin
+Dado que se dispone de una ruta ASR modular candidata y una combinación CPU/NPU identificada
+Y se ejecuta el mismo audio de evaluación en memoria con versiones y configuración registradas
+Cuando se comparan la referencia CPU y la partición NPU+CPU sin usar GPU dedicada y solo si BDD-14 confirma ejecución NPU
+Entonces se registran por separado las medidas de latencia de arranque/fría y de ejecución caliente para cada ruta
+Y se registra el consumo de recursos observado en cada ruta
+Y se evalúa y registra la calidad/precisión respecto a una referencia identificada y con el método empleado
+Y se documentan las versiones y condiciones del ensayo para que pueda repetirse
+Y no se declara ganadora una ruta por superar un umbral no aprobado
+Y los resultados no guardan el audio ni el contenido de transcripciones en logs o archivos
+```
+
+**Resultado:** se comparan resultados observados, no una meta cuantitativa inexistente. No se inventan límites de latencia, precisión, memoria o aceleración. Si falta una muestra/referencia comparable, una medida acordada o soporte de hardware, esa parte del resultado se marca pendiente en vez de estimarse.
+
+### BDD-16 — La selección de ASR online requiere soporte documentado para ambos idiomas
+
+**Requisitos:** RF-04, RNF-01, RNF-04, RNF-06, DEC-05, DEC-14, DEC-15.
+
+```gherkin
+Dado que Babel debe admitir ASR online en inglés y español
+Cuando se revisa un candidato modular de encoder, decoder y joiner
+Entonces la evidencia del candidato documenta su modo online y soporte para ambos idiomas
+Y se registra por separado si la partición encoder-en-NPU y componentes-en-CPU está soportada en el hardware de prueba
+Y solo se propone el candidato para evaluación si se documentan esas condiciones
+Y si falta evidencia para uno de los idiomas, se mantiene la selección pendiente
+Y no se inventa un nombre de modelo ni se afirma cobertura bilingüe por el nombre del runtime
+```
+
+**Resultado:** la ficha del candidato `nvidia/nemotron-3.5-asr-streaming-0.6b` declara `en-US`, `en-GB`, `es-ES` y `es-US`; DEC-15 lo selecciona para integrar el prototipo NeMo-Speech.cpp CPU. Esto permite probar la selección de idioma, pero no acepta el modelo para producción ni valida voz de reunión. La ruta NPU+OpenVINO es separada y sigue pendiente del SKU Core Ultra, driver y ejecución efectiva. Ollama y Whisper no se adoptan como motor de esta ruta evaluada.
+
+### BDD-17 — El prototipo NeMo incremental corre localmente en CPU con las dos fuentes diferenciadas
+
+**Requisitos:** RF-01, RF-02, RF-04, RNF-01, RNF-02, RNF-06, DEC-02, DEC-05, DEC-13, DEC-14, DEC-15.
+
+**Estado:** NeMo-Speech.cpp v0.2.0 por C ABI en CPU está integrado en el prototipo; se reportan 28/28 pruebas aprobadas. El escenario sigue siendo criterio de aceptación y no se considera completo por las sondas parciales descritas abajo.
+
+```gherkin
+Dado que el usuario ha iniciado una sesión y ha elegido inglés→español o español→inglés
+Y la ruta de prototipo usa NeMo-Speech.cpp v0.2.0 mediante su C ABI dentro del proceso
+Y Teams process-loopback y el micrófono seleccionado entregan audio como fuentes separadas
+Cuando se envían bloques incrementales al modelo candidato Q8_0 `nvidia/nemotron-3.5-asr-streaming-0.6b`
+Entonces el ASR se ejecuta localmente en CPU, sin GPU dedicada ni servidor
+Y conserva la procedencia Teams o Micrófono desde cada bloque hasta su mensaje
+Y no mezcla audio ni estado incremental de una fuente con el de la otra
+Y usa como idioma de reconocimiento el origen que corresponde a la dirección elegida
+Y no cambia silenciosamente el dispositivo de ejecución ni presenta etiquetas acústicas como identidad real de Teams
+Y la traducción recibe solo texto confirmado según BDD-18
+```
+
+**Estado observado y límite de aceptación:** la suite de pruebas reportada para el prototipo es 28/28 aprobadas. El smoke con DLL y modelo reales valida carga C ABI/CPU; el pipeline Babel/MT procesó TTS efímero EN→ES y ES→EN una fuente cada vez, y la UI inició offscreen con dos entradas WASAPI y dos direcciones. En la sonda separada de process-loopback hubo señal en 997/997 paquetes y 201805 muestras durante 10 s. En la sesión integrada de 20 s se iniciaron el capturador de Teams y FDUCE, se detectó señal y no hubo errores ni saturación tras el gate RMS, pero la UI recibió 0 hipótesis y 0 mensajes finales. Por tanto, se verifica integración y señal de captura, pero BDD-17 no pasa ASR→MT con voz de llamada.
+
+El gate RMS actual es 0.008: omite bloques de baja energía antes de detectar voz y conserva el silencio posterior para endpointing. Es un detalle observado de implementación, no un umbral de aceptación ni evidencia de que se reconoció voz real. Las mediciones/smokes previos en i5-13400F con JFK y TTS sintéticos no son WER ni evaluación de voz de reunión. No se han validado Core Ultra/NPU/OpenVINO, latencia extremo a extremo, exclusión de otras aplicaciones ni RF-05; identidad real de Teams sigue bloqueada en BDD-06. La licencia y redistribución del modelo también siguen pendientes.
+
+### BDD-18 — Las hipótesis ASR se actualizan sin duplicados y solo se traduce texto confirmado
+
+**Requisitos:** RF-04, RF-06, RF-07, RNF-01, RNF-06, DEC-05, DEC-15.
+
+**Estado:** el prototipo actual ya integra NeMo; el criterio de parciales sin duplicados y de traducir solo texto confirmado sigue sujeto a verificación observable en una sesión con voz. No se afirma que las pruebas sintéticas representen una llamada real.
+
+```gherkin
+Dado que NeMo emite hipótesis parciales sucesivas para el mismo segmento y origen
+Y el usuario ha elegido explícitamente una dirección inglés→español o español→inglés
+Cuando una hipótesis parcial cambia y más tarde el ASR confirma el segmento
+Entonces Babel actualiza la tarjeta provisional existente en lugar de añadir una tarjeta duplicada
+Y conserva separados el texto provisional y el texto confirmado
+Y no envía ni muestra una traducción definitiva de las hipótesis parciales
+Y traduce el texto confirmado una vez a la lengua de destino elegida
+Y conserva en el mensaje la procedencia del audio que originó el segmento
+```
+
+**Resultado:** “confirmado” significa resultado final/estable emitido por el ASR incremental, no una hipótesis que aún pueda cambiar. La integración reportada presenta parciales y solicita MT solo para finales; el smoke Babel/MT sintético recorrió ambos sentidos. Sin embargo, la sesión integrada de 20 s produjo 0 hipótesis y 0 finales, de modo que esta evidencia no permite aceptar BDD-18 en voz de llamada ni comprobar allí la ausencia de duplicados. Las hipótesis y sus traducciones siguen siendo efímeras conforme a RF-06/RF-07; no se presume latencia ni precisión.
+
+## 3. Resumen de cobertura y brechas
+
+| Requisito | Cobertura BDD | Estado |
+|---|---|---|
+| RF-01 | BDD-01, BDD-04, BDD-07 | Cubierto para estados de inicio, error y parada; comprobar comportamiento real en Windows. |
+| RF-02 | BDD-02, BDD-03, BDD-04, BDD-17 | Parcial: dos entradas WASAPI inician y process-loopback produjo señal; el flujo integrado no produjo mensajes y falta probar procedencia de segmentos y aislamiento. |
+| RF-03 | BDD-03, BDD-04 | Cubierto; requiere prueba concurrente con otra aplicación. |
+| RF-04 | BDD-05, BDD-16, BDD-17, BDD-18 | Parcial: NeMo/ASR y MT están integrados en el prototipo y TTS sintético recorre ambos sentidos; falta verificar la propagación de la dirección UI→ASR/MT. En la sesión integrada de 20 s hubo 0 hipótesis/finales. Calidad, latencia y recorrido con voz de llamada siguen sin validar. |
+| RF-05 | BDD-06 | BLOCKED: la revisión documental es parcial; no pasa aceptación de llamada real hasta una prueba reproducible de identidad y correlación. |
+| RF-06 | BDD-07, BDD-08, BDD-09, BDD-10, BDD-17, BDD-18 | Cubierto como descarte de audio, mensajes, estado ASR incremental, nombre local y etiquetas, y ausencia de historial; falta verificar almacenamiento real. |
+| RF-07 | BDD-07, BDD-08, BDD-09, BDD-10, BDD-17, BDD-18 | Cubierto como prohibición observable de guardar contenido y metadatos del fallback; verificar que no haya escrituras indirectas. |
+| RF-08 | BDD-10 | Fallback conectado en el prototipo con embeddings por ventana, campo de nombre local y color estable por etiqueta. Clasificación de una llamada Teams, voces cambiantes/solapadas, aislamiento y estabilidad siguen pendientes de validación manual. No satisface RF-05. |
+| RF-09 | BDD-11, BDD-12, BDD-13 | Cubierto en cuanto a visibilidad de retraso, saturación/pérdida y errores. BDD-12 refleja la política provisional para esta build, aún no confirmada por el usuario como requisito de producto; ASR en una llamada real de Teams no está validado. |
+| RNF-01 | BDD-05, BDD-14, BDD-15, BDD-16, BDD-17, BDD-18 | Cubierto para mantener el ASR evaluado local; NeMo usa C ABI en proceso en CPU y no servidor. No añadir inferencia ni servicios remotos. |
+| RNF-02 | BDD-02, BDD-11, BDD-12, BDD-13, BDD-17 | Parcial: el flujo integrado de 20 s no reportó errores ni saturación tras el gate RMS, pero no produjo texto; esto no valida estabilidad, callback, reconexión ni comportamiento bajo carga. La conducta provisional de cola llena está descrita en BDD-12. |
+| RNF-03 | — | Sin escenario BDD: es una restricción de diseño que se comprueba en revisión técnica/TDD. |
+| RNF-04 | BDD-14, BDD-15, BDD-16 | Cubierto como evaluación reproducible sin umbrales inventados. Hardware, modelo y aceptación cuantitativa siguen pendientes. |
+| RNF-05 | — | Sin escenario BDD para distribución; licencias y empaquetado quedan pendientes antes de redistribuir. |
+| RNF-06 | BDD-11, BDD-12, BDD-13, BDD-14, BDD-15, BDD-16, BDD-17, BDD-18 | Cubierto para distinguir medidas observadas de garantías. 28/28 pruebas y smokes sintéticos/probe de captura no validan ASR→MT en llamada real, latencia extremo a extremo, Core Ultra/NPU/OpenVINO ni calidad de voz de reunión. |
+
+No hay escenarios sin requisito o decisión identificados. BDD-04 concreta el error de captura permitido por RF-01..03; BDD-13/17 cubren errores del pipeline y BDD-07/08/12 el descarte/visibilidad al detener, cerrar o saturarse. BDD-12 describe la política provisional de esta build; puede cambiar y no equivale a confirmación del usuario como requisito de producto. BDD-14..16 cubren la prueba CPU/NPU de DEC-13/14; BDD-17/18 cubren el prototipo CPU/C ABI de DEC-15. La sesión integrada detectó señal, pero 0 hipótesis/finales; las pruebas no aceptan llamada real, NPU ni RF-05. La validación de aislamiento frente a otra aplicación y la ejecución en Core Ultra también siguen pendientes.
+
+## 4. Decisiones que afectan a aceptación o ejecución
+
+| Decisión | Estado o pendiente | Efecto en BDD |
+|---|---|---|
+| DEC-03 | Revisión documental oficial parcial: TeamsJS solo expone detección booleana; Graph roster/Get participant no ofrece speaker-tracks y Get participant requiere `participantId` ya conocido; RSC enumera permisos delegados `Supported` pero no documenta un endpoint consumible de active speaker/audio correlacionable. Se evaluó `getMeetingDetailsVerbose()` y no aporta participantId/nombre, señal temporal ni audio por hablante; solo cubre ciertas llamadas PSTN/1:1, no Teams meetings, exige pin de administrador y no es utilizable con la MSA personal actual porque crear Teams apps requiere M365 trabajo/escuela. El sondeo autorizado del ZIP 1:1 confirma solo que ese ZIP no enlaza callId activo con participante/turno ([docs/FEASIBILITY.md](FEASIBILITY.md)); no prueba API soportada ni RSC. No se expusieron datos privados, se eliminaron copias temporales y TeamsSender/Meeting Hub quedaron sin uso. T-25 sigue bloqueado antes de instalación, pin o consentimiento hasta identificar otra operación que sí permita probar la correlación. | BDD-06 permanece BLOCKED; BDD-10/RF-08 es fallback autorizado y no sustituye RF-05. |
+| DEC-10 | Confirmada: habilitar etiquetas acústicas locales «Participante N» para remotos y un nombre configurado para el micrófono, ambos solo por sesión; RF-05 permanece bloqueado. | BDD-10 cubre flujo, nombre antes de iniciar y manejo conservador de ambigüedad. El prototipo numera los grupos por orden de primera aceptación; los cambios de voz pueden dividir o fusionar grupos y requieren prueba manual. |
+| DEC-12 | Propuesta operativa provisional del coordinador para esta build, no confirmada por el usuario como requisito de producto y reversible: al saturarse la cola, conservar audio reciente, descartar bloques antiguos pendientes, marcar la discontinuidad, avisar visiblemente de la posible pérdida de frases y mantener activa la sesión. No fija umbral de latencia ni garantiza conservación sin pérdidas. | BDD-12 expresa el comportamiento objetivo provisional de esta build. Puede revisarse tras observar el comportamiento y las mediciones; no atribuir al usuario su aprobación como requisito de producto. |
+| DEC-13 | Preferencia confirmada para esta ronda: excluir GPU dedicada y priorizar la evaluación de Intel NPU con OpenVINO. El usuario indicó Intel Core Ultra; el SKU/generación exactos, compatibilidad y aceleración real siguen pendientes. | BDD-14 comprueba el dispositivo real y evita llamar NPU a una ejecución CPU. BDD-15 compara rutas solo con hardware identificado y sin umbrales de aceptación inventados. |
+| DEC-14 | Hipótesis técnica propuesta: evaluar ASR online modular por componentes, con encoder en Intel NPU vía OpenVINO y decoder/joiner pequeños en CPU si la combinación está soportada. No hay modelo ni partición seleccionados; Ollama y Whisper no son motores de la ruta evaluada. | BDD-14..15 cubren ejecución y comparación reproducibles. BDD-16 ahora registra el candidato bilingüe documentado de DEC-15, pero no lo convierte en modelo para producción ni desbloquea la ruta NPU. El hardware y los umbrales siguen pendientes. |
+| DEC-15 | NeMo-Speech.cpp v0.2.0 por C ABI/CPU dentro del proceso está integrado en el prototipo; usa el modelo Q8_0 `nvidia/nemotron-3.5-asr-streaming-0.6b`, sin GPU ni servidor. | BDD-16 verifica la evidencia bilingüe declarada; BDD-17/18 describen el recorrido integrado y sus criterios aún no satisfechos con voz de llamada. Reporte actual: 28/28 pruebas; smoke de DLL/modelo y pipeline Babel/MT con TTS efímero EN→ES/ES→EN, una fuente cada vez; UI offscreen con dos entradas WASAPI y dos direcciones. En 10 s, process-loopback tuvo señal en 997/997 paquetes y 201805 muestras. En la sesión integrada de 20 s hubo señal pero 0 hipótesis/finales. No se acepta ASR→MT en llamada, latencia, Core Ultra/NPU, aislamiento ni RF-05; calidad y licencias siguen pendientes. |
+| DEC-05 | Confirmada: dirección ES↔EN seleccionable por sesión, sin valor predeterminado. | El selector está implementado; falta comprobar con voz la propagación a ASR y MT. La calidad de modelos sigue pendiente. |
+| DEC-06 | Python 3.12.10 y dependencias directas están fijados; imports comprobados en el entorno local. | Falta verificar una instalación limpia desde el lock en otro equipo Windows. No se prescribe un modelo ASR predeterminado. |
+| DEC-07 | Validar process-loopback con Teams y el micrófono en dispositivos/clientes objetivo. | BDD-02..04 requieren integración real antes de declarar captura completa. |
+| DEC-08 | Acordar latencia/calidad, hardware mínimo y presupuestos de recursos. | No se establecen umbrales en BDD-05. |
+| DEC-09 | Acordar empaquetado y estrategia de entrega de pesos tras revisar licencias. | No se declara distribución final. |
+
+**Decisiones confirmadas aplicadas:** DEC-01 (escritorio Windows local, sin bot), DEC-02 (Teams process-loopback y micrófono separado, sin salida global), DEC-03 (nombres automáticos como requisito), DEC-04 (sin persistencia ni historial), DEC-05 (selector ES↔EN sin valor predeterminado) y DEC-10 (fallback acústico/local autorizado, sin sustituir identidad real). La vía técnica de DEC-03 y la validación de captura de DEC-02/07 permanecen pendientes aunque el requisito de producto esté confirmado.
