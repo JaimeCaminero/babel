@@ -85,7 +85,7 @@ $synth.Dispose()
     return base64.b64decode(result.stdout.strip())
 
 
-def queue_wave(session: LiveMicrophoneSession, wav_bytes: bytes) -> None:
+def queue_wave(session: LiveMicrophoneSession, wav_bytes: bytes, *, paced: bool = False) -> None:
     with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
         rate = wav.getframerate()
         channels = wav.getnchannels()
@@ -96,22 +96,28 @@ def queue_wave(session: LiveMicrophoneSession, wav_bytes: bytes) -> None:
     padding = np.zeros(rate * 2 * channels, dtype=np.int16)
     samples = np.concatenate((samples, padding))
     values_per_chunk = frame_count * channels
+    paced_start = time.monotonic()
     for offset in range(0, samples.size, values_per_chunk):
+        if paced:
+            scheduled = paced_start + (offset // values_per_chunk) * frame_count / rate
+            remaining = scheduled - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
         pcm = samples[offset : offset + values_per_chunk]
         if pcm.size < frame_count * channels:
             pcm = np.pad(pcm, (0, frame_count * channels - pcm.size))
-        session._on_teams_audio_block(
-            AudioBlock(
-                timestamp=time.time(),
-                sample_rate=rate,
-                channels=channels,
-                pcm_s16le=pcm.tobytes(),
-                is_silence=not bool(np.any(pcm)),
-            )
+        block = AudioBlock(
+            timestamp=time.time(),
+            sample_rate=rate,
+            channels=channels,
+            pcm_s16le=pcm.tobytes(),
+            is_silence=not bool(np.any(pcm)),
         )
+        session._on_teams_audio_block(block)
+        session._on_microphone_audio_block(block)
 
 
-def run_smoke() -> None:
+def run_smoke(*, paced: bool = False) -> None:
     models_dir = PROJECT_ROOT / ".models"
     runtime_home = resolve_runtime_home(models_dir)
     model_path = find_model_path(models_dir)
@@ -135,15 +141,22 @@ def run_smoke() -> None:
             )
             speaker_labeler = SherpaSpeakerLabeler(speaker_model)
             voice = synthesize_in_memory(language_prefix, phrase)
-            worker = Thread(
-                target=session._consume_source,
-                args=(AudioSource.TEAMS, recognizer, translator, speaker_labeler),
-                daemon=True,
-            )
-            worker.start()
-            queue_wave(session, voice)
+            workers = [
+                Thread(
+                    target=session._consume_source,
+                    args=(source, recognizer, translator, labeler),
+                    daemon=True,
+                )
+                for source, labeler in (
+                    (AudioSource.TEAMS, speaker_labeler),
+                    (AudioSource.LOCAL_MICROPHONE, None),
+                )
+            ]
+            for worker in workers:
+                worker.start()
+            queue_wave(session, voice, paced=paced)
 
-            messages = []
+            messages = {source: [] for source in AudioSource}
             failure: str | None = None
             last_event_time = time.monotonic()
             deadline = time.monotonic() + 30
@@ -151,7 +164,11 @@ def run_smoke() -> None:
                 try:
                     event = session.events.get(timeout=0.1)
                 except queue.Empty:
-                    if session._teams_audio_blocks.empty() and time.monotonic() - last_event_time > 2.0:
+                    if (
+                        session._teams_audio_blocks.empty()
+                        and session._microphone_audio_blocks.empty()
+                        and time.monotonic() - last_event_time > 2.0
+                    ):
                         break
                     continue
                 last_event_time = time.monotonic()
@@ -159,17 +176,26 @@ def run_smoke() -> None:
                     failure = event.kind
                     break
                 if event.kind == "message" and event.message is not None:
-                    messages.append(event.message)
+                    messages[event.message.source].append(event.message)
 
             session._stop.set()
-            worker.join(timeout=3)
+            for worker in workers:
+                worker.join(timeout=3)
             if failure:
                 raise RuntimeError(f"Falló el pipeline local durante {locale}: {failure}")
-            if not messages:
+            if not any(messages.values()):
                 raise RuntimeError(f"NeMo no confirmó ningún segmento en {locale}")
-            print(f"{locale} -> {direction.value}")
-            for message in messages:
-                print(f"  {message.original_text} => {message.translated_text} [{message.author_label}]")
+            missing_sources = [source.value for source, items in messages.items() if not items]
+            if missing_sources:
+                raise RuntimeError(f"NeMo no confirmó mensajes para: {', '.join(missing_sources)}")
+            mode = "paced (160 ms)" if paced else "unpaced"
+            print(f"{locale} -> {direction.value} [{mode}; Teams + mic]")
+            for source, items in messages.items():
+                for message in items:
+                    print(
+                        f"  {source.value}: {message.original_text} => "
+                        f"{message.translated_text} [{message.author_label}]"
+                    )
             del voice
     finally:
         recognizer.close()
@@ -179,5 +205,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Smoke CPU efímero: sintetiza voz en memoria y comprueba ASR/MT EN↔ES sin guardar audio."
     )
-    parser.parse_args()
-    run_smoke()
+    parser.add_argument(
+        "--paced",
+        action="store_true",
+        help="Feed synthetic audio in 160 ms blocks to Teams and microphone streams concurrently.",
+    )
+    args = parser.parse_args()
+    run_smoke(paced=args.paced)

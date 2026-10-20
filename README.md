@@ -8,7 +8,7 @@ El ASR del prototipo usa NeMo-Speech.cpp v0.2.0 mediante su C ABI, dentro del pr
 
 - La interfaz, selección explícita EN→ES o ES→EN, dos colas y streams de ASR separados, hipótesis provisionales y traducción de resultados confirmados están implementados.
 - La suite `unittest` pasa 32/32 pruebas; incluye pruebas sinteticas del gate de audio y la UI.
-- El adaptador real cargó la DLL NeMo y el modelo Q8_0 en CPU. Con voz sintética de Windows procesada por el código de sesión, Babel obtuvo transcripción y traducción en las dos direcciones, una fuente cada vez. El pipeline admite colas y streams separados para Teams y micrófono, pero la prueba simultánea en una llamada real aún no produjo mensajes.
+- El adaptador real cargó la DLL NeMo y el modelo Q8_0 en CPU. `tools/nemo_streaming_smoke.py --paced` procesó TTS efímera a bloques de 160 ms en los consumidores de Teams y micrófono simultáneamente: obtuvo dos mensajes finales traducidos por fuente, tanto EN→ES como ES→EN. Es evidencia sintética de ASR/MT y streams concurrentes; no prueba captura WASAPI ni una llamada real.
 - En el clip inglés sintético, la sonda del adaptador midió 80 ms de mediana y 90 ms en p95 por envío de bloque y lectura de resultados, en este PC Intel Core i5-13400F. La cifra no es latencia de extremo a extremo de Teams ni pronóstico para el Core Ultra 7.
 - Una sonda efimera de process-loopback de 10 s observo muestras PCM no nulas en 997/997 paquetes, pero ninguna alcanzo magnitud 262 (aprox. RMS normalizado 0,008); no se confirmo habla. Una sesion integrada anterior de 20 s obtuvo cero hipotesis y cero mensajes finales. No se ha repetido una llamada real despues del ajuste estereo ni se ha validado ASR con voz de Teams.
 - El modelo de embeddings puede mostrar «Participante N» o «Voz sin clasificar». No son nombres de Teams y no separan con fiabilidad cada turno. RF-05, la identificación automática con nombres reales, sigue bloqueada.
@@ -86,11 +86,33 @@ Para repetir las pruebas:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Para repetir el smoke de voz sintética EN↔ES dentro del proceso (Windows genera y mantiene el audio en memoria):
+Para comprobar ASR y traducción con TTS sintética en memoria y sin temporizar la entrada:
 
 ```powershell
 .\.venv\Scripts\python.exe .\tools\nemo_streaming_smoke.py
 ```
+
+Para comprobar ambos streams simultáneos alimentados a ritmo de 160 ms, que es la opción más parecida al flujo continuo:
+
+```powershell
+.\.venv\Scripts\python.exe .\tools\nemo_streaming_smoke.py --paced
+```
+
+Este smoke solo usa voz sintética generada en memoria. No requiere llamada, no prueba los dispositivos WASAPI ni confirma la calidad o latencia con voz humana.
+
+Para probar por separado el candidato experimental de diarización local (no está conectado a Babel), descarga primero el modelo Sortformer de unos 102 MiB al caché local:
+
+```powershell
+.\.toolcache\NeMoSpeech\bin\nemo-speech.exe pull nvidia/Nemotron-3-Diarization
+```
+
+Después ejecuta la sonda con audio TTS sintético en memoria, acompasado a bloques de 160 ms:
+
+```powershell
+.\.venv\Scripts\python.exe .\tools\nemo_diarization_probe.py --paced
+```
+
+La sonda informa etiquetas anónimas, consistencia en cuatro turnos sintéticos y tiempos exploratorios de segmentos. No utiliza la llamada ni el audio del usuario, no guarda audio y no identifica nombres reales de Teams. Esta prueba no acepta Sortformer para la aplicación; Sherpa sigue siendo el prototipo vigente hasta completar la evaluación de voz real y decidir el cambio. No redistribuyas el peso antes de revisar su licencia OpenMDW 1.1 y condiciones.
 
 ## Limitaciones pendientes
 
