@@ -125,6 +125,81 @@ class MainWindowStatusTests(unittest.TestCase):
         window._session = None
         window.close()
 
+    def test_audio_level_indicators_are_separate_and_reset_when_session_stops(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        teams_level = window.findChild(QLabel, "teamsAudioLevel")
+        microphone_level = window.findChild(QLabel, "microphoneAudioLevel")
+
+        self.assertIsNotNone(teams_level)
+        self.assertIsNotNone(microphone_level)
+        assert teams_level is not None and microphone_level is not None
+        self.assertIn("sin chunk", teams_level.text().lower())
+        self.assertIn("sin chunk", microphone_level.text().lower())
+
+        session.events.put(
+            SessionEvent(
+                "audio_level",
+                source=AudioSource.TEAMS,
+                signal_rms=0.0,
+                asr_submitted=False,
+            )
+        )
+        window._poll_events()
+        self.assertIn("0.000000", teams_level.text())
+        self.assertIn("omitido", teams_level.text().lower())
+        self.assertNotIn("sin chunk", teams_level.text().lower())
+
+        session.events.put(
+            SessionEvent(
+                "audio_level",
+                source=AudioSource.TEAMS,
+                signal_rms=0.004,
+                asr_submitted=False,
+            )
+        )
+        window._poll_events()
+
+        self.assertIn("0.004000", teams_level.text())
+        self.assertIn("omitido", teams_level.text().lower())
+        self.assertIn("sin chunk", microphone_level.text().lower())
+        self.assertNotIn("voz detectada", teams_level.text().lower())
+
+        session.events.put(
+            SessionEvent(
+                "audio_level",
+                source=AudioSource.LOCAL_MICROPHONE,
+                signal_rms=0.012,
+                asr_submitted=True,
+            )
+        )
+        window._poll_events()
+        self.assertIn("0.012000", microphone_level.text())
+        self.assertIn("ASR", microphone_level.text())
+        self.assertIn("0.004000", teams_level.text())
+
+        session.events.put(
+            SessionEvent(
+                "audio_level",
+                source=AudioSource.TEAMS,
+                signal_rms=0.004,
+                asr_submitted=True,
+            )
+        )
+        window._poll_events()
+        self.assertIn("bajo gate", teams_level.text().lower())
+        self.assertIn("endpointing", teams_level.text().lower())
+        self.assertIn("0.012000", microphone_level.text())
+
+        session.events.put(SessionEvent("stopped"))
+        window._poll_events()
+        self.assertIn("sin chunk", teams_level.text().lower())
+        self.assertIn("sin chunk", microphone_level.text().lower())
+        window._session = None
+        window.close()
+
     def _window_with_microphone(self) -> MainWindow:
         with patch(
             "babel.ui.main_window.list_wasapi_microphones",
@@ -159,10 +234,12 @@ class MainWindowStatusTests(unittest.TestCase):
             assert isinstance(session, _FakeSession)
             self.assertEqual(session.kwargs["local_user_name"], "Jaime")
             self.assertTrue(session.started)
+            window._set_audio_level(AudioSource.TEAMS, 0.01, True)
             window._stop_session()
 
         self.assertTrue(session.stopped)
         self.assertEqual(window._user_name_input.text(), "")
+        self.assertIn("sin chunk", window.findChild(QLabel, "teamsAudioLevel").text().lower())
         window.close()
 
     def test_close_discards_session_and_clears_local_name(self) -> None:
@@ -174,10 +251,15 @@ class MainWindowStatusTests(unittest.TestCase):
             session = window._session
             self.assertIsInstance(session, _FakeSession)
             assert isinstance(session, _FakeSession)
+            window._set_audio_level(AudioSource.LOCAL_MICROPHONE, 0.01, True)
             window.close()
 
         self.assertTrue(session.stopped)
         self.assertEqual(window._user_name_input.text(), "")
+        self.assertIn(
+            "sin chunk",
+            window.findChild(QLabel, "microphoneAudioLevel").text().lower(),
+        )
 
     def test_speaker_color_is_stable_until_session_messages_are_cleared(self) -> None:
         with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):

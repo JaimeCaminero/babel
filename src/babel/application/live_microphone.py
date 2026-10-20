@@ -48,6 +48,8 @@ class SessionEvent:
     hypothesis_text: str | None = field(default=None, repr=False)
     failure_stage: str | None = None
     failure_code: int | None = None
+    signal_rms: float | None = None
+    asr_submitted: bool | None = None
 
 
 class LiveMicrophoneSession:
@@ -295,12 +297,28 @@ class LiveMicrophoneSession:
                     elif utterance_timestamp is None:
                         # Avoid running ASR on idle/near-silent audio. Once speech
                         # starts, keep trailing silence flowing so NeMo can endpoint.
+                        self._publish(
+                            SessionEvent(
+                                "audio_level",
+                                source=source,
+                                signal_rms=rms,
+                                asr_submitted=False,
+                            )
+                        )
                         continue
 
                     failure_stage = "recognize"
                     results = stream.push(chunk, STREAM_SAMPLE_RATE)
                     if self._stop.is_set() or self._discard.is_set():
                         break
+                    self._publish(
+                        SessionEvent(
+                            "audio_level",
+                            source=source,
+                            signal_rms=rms,
+                            asr_submitted=True,
+                        )
+                    )
                     for result in results:
                         text = result.text.strip()
                         if not text:

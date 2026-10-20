@@ -1,6 +1,6 @@
 # Babel — especificación BDD del primer MVP
 
-**Fecha:** 2026-10-20 · **Versión:** 0.14 · **Fuente:** `docs/SPEC_SDD.md` y `AGENTS.md`.
+**Fecha:** 2026-10-20 · **Versión:** 0.15 · **Fuente:** `docs/SPEC_SDD.md` y `AGENTS.md`.
 
 ## 1. Regla de aceptación
 
@@ -212,11 +212,18 @@ Y no fuerza una etiqueta «Participante N» ni un nombre real
 ```gherkin
 Dado que una sesión activa recibe bloques de Teams por process-loopback
 Y cada bloque conserva el origen Teams y se evalúa como chunk mono de 160 ms
+Y todavía no hay una emisión ASR activa
 Cuando el bloque contiene muestras PCM no nulas pero su RMS queda por debajo de `MIN_VOICE_RMS=0.008`
 Entonces la interfaz indica «Muestras de Teams bajo el gate; no se envían a ASR»
 Y conserva Teams como origen del estado
 Y no afirma que se haya detectado voz, que no haya voz inteligible ni que exista una transcripción
 Y si llega después el evento de inicio del micrófono, ese evento no sustituye el diagnóstico de Teams
+
+Dado que ya hay una emisión ASR activa para Teams
+Cuando llega un chunk posterior con RMS menor que `MIN_VOICE_RMS=0.008`, incluido RMS cero
+Entonces el chunk se envía al ASR como contexto para el endpointing
+Y el estado de Teams refleja el envío real de ese chunk, aunque su RMS esté bajo el gate
+Y no se muestra como «omitido» ni se describe como voz detectada
 
 Dado que una sesión activa recibe un chunk de Teams cuyo RMS alcanza o supera `MIN_VOICE_RMS=0.008`
 Cuando ese bloque se envía al ASR
@@ -233,7 +240,7 @@ Y muestra el estado degradado y la fuente o etapa afectada cuando se conoce
 Y solo muestra texto y traducción cuando esas etapas hayan producido resultados
 ```
 
-**Verificación parcial y límite:** `test_teams_signal_below_gate_is_reported_and_skipped_until_gate_crosses` usa audio sintético: comprueba que chunks con RMS > 0 y < 0.008 producen una sola señal de estado y no se envían al ASR, mientras chunks con RMS ≥ 0.008 producen un evento separado y sí se envían. Pruebas de UI offscreen con dobles comprueban que los estados visibles son distintos y que un evento `capturing_microphone` tardío no borra el diagnóstico de Teams. Estas pruebas unitarias/UI verifican parcialmente este escenario, pero no prueban captura real, voz, habla inteligible ni ASR de una llamada; cruzar el gate no confirma voz.
+**Verificación parcial y límite:** `test_teams_signal_below_gate_is_reported_and_skipped_until_gate_crosses` comprueba con audio sintético que RMS bajo sin emisión activa se omite, RMS 0.008 o superior se envía y el estado de Teams sobrevive a un evento tardío del micrófono. T-56 añade cobertura sintética de RMS bajo/cero enviado durante una emisión activa y de los indicadores por origen. Las pruebas unitarias/UI verifican parcialmente este escenario, pero no prueban captura real, voz, habla inteligible ni ASR de una llamada; cruzar el gate no confirma voz.
 
 La sonda de Teams de 10 s encontró al menos una muestra PCM no nula en cada uno de 997/997 paquetes, pero ninguna alcanzó magnitud absoluta 262; no confirmó habla y no se guardó audio. Ese resultado motivó la distinción del gate, pero no prueba que hubiera o no voz inteligible. En la sesión integrada anterior, la UI anunciaba audio de Teams ante cualquier muestra no nula antes del gate. No hubo una llamada real posterior a los cambios de estado. RF-03 (aislamiento frente a otras aplicaciones) y RF-05 (nombre real correlacionado) siguen pendientes; BDD-11 no acepta la captura ni el ASR de una llamada real.
 
@@ -338,7 +345,7 @@ Y no se inventa un nombre de modelo ni se afirma cobertura bilingüe por el nomb
 
 **Requisitos:** RF-01, RF-02, RF-04, RNF-01, RNF-02, RNF-06, DEC-02, DEC-05, DEC-13, DEC-14, DEC-15.
 
-**Estado:** NeMo-Speech.cpp v0.2.0 por C ABI en CPU está integrado en el prototipo; la suite completa reportada tras los cambios de estado del gate y el ajuste estéreo es 37/37. El escenario sigue siendo criterio de aceptación y no se considera completo por las sondas parciales descritas abajo.
+**Estado:** NeMo-Speech.cpp v0.2.0 por C ABI en CPU está integrado en el prototipo; la suite completa reportada tras los cambios de estado del gate y el ajuste estéreo es 40/40. El escenario sigue siendo criterio de aceptación y no se considera completo por las sondas parciales descritas abajo.
 
 ```gherkin
 Dado que el usuario ha iniciado una sesión y ha elegido inglés→español o español→inglés
@@ -353,7 +360,7 @@ Y no cambia silenciosamente el dispositivo de ejecución ni presenta etiquetas a
 Y la traducción recibe solo texto confirmado según BDD-18
 ```
 
-**Estado observado y límite de aceptación:** la suite completa reportada tras el ajuste estéreo y los cambios del gate es 37/37 aprobadas. Incluye las verificaciones unitarias/UI con dobles descritas en BDD-11, que no validan entrada real de voz. El smoke local con DLL y modelo reales valida carga C ABI/CPU. El smoke sintético concurrente T-55 (`tools/nemo_streaming_smoke.py --paced`) alimentó TTS efímero en RAM cada 160 ms a los dos consumidores Babel de Teams y micrófono, con streams independientes del mismo reconocedor. En CPU sobre i5-13400F, en ambas direcciones EN→ES y ES→EN, cada fuente produjo dos mensajes finales traducidos; Teams usó etiqueta pseudónima y el micrófono el nombre local configurado. Esto verifica parcialmente el recorrido sintético de los dos consumidores, no captura WASAPI/Teams ni una llamada real. La UI inició offscreen con dos entradas WASAPI y dos direcciones, pero ese inicio no demuestra que esas capturas alimentaran el smoke.
+**Estado observado y límite de aceptación:** la suite completa reportada tras el ajuste estéreo y los cambios del gate es 40/40 aprobadas. Incluye las verificaciones unitarias/UI con dobles descritas en BDD-11, que no validan entrada real de voz. El smoke local con DLL y modelo reales valida carga C ABI/CPU. El smoke sintético concurrente T-55 (`tools/nemo_streaming_smoke.py --paced`) alimentó TTS efímero en RAM cada 160 ms a los dos consumidores Babel de Teams y micrófono, con streams independientes del mismo reconocedor. En CPU sobre i5-13400F, en ambas direcciones EN→ES y ES→EN, cada fuente produjo dos mensajes finales traducidos; Teams usó etiqueta pseudónima y el micrófono el nombre local configurado. Esto verifica parcialmente el recorrido sintético de los dos consumidores, no captura WASAPI/Teams ni una llamada real. La UI inició offscreen con dos entradas WASAPI y dos direcciones, pero ese inicio no demuestra que esas capturas alimentaran el smoke.
 
 La implementación observada de captura usa el PID raíz de Teams con `INCLUDE_TREE` y PCM16 estéreo a 44.1 kHz, de acuerdo con el sample oficial de Windows. Se observaron descendientes WebView2, pero no se verificó qué proceso tiene la sesión de audio ni se midió su peak meter. La repetición T-23 usó el PID 46308: dos probes de 8 s recibieron 797 paquetes cada uno. Con umbral de magnitud PCM 262 no hubo paquetes ni muestras sobre el umbral; con umbral 1, los 797/797 paquetes tuvieron muestras no nulas, con 161,329 muestras no nulas en total. En una medición adicional de 6 s en RAM, el RMS por paquete fue p50/p95/máximo 0.000015 y el pico PCM máximo fue 1, muy por debajo del gate RMS 0.008. No se confirmó habla durante esos intervalos; esta señal de nivel muy bajo no demuestra que process-loopback haya fallado ni acepta voz de Teams. El issue abierto [#414 de Windows-classic-samples](https://github.com/microsoft/Windows-classic-samples/issues/414) es un reporte individual no confirmado de Teams Desktop silenciado con process-loopback; no es un resultado de Babel ni una conclusión general sobre la API. No se guardó audio ni texto. T-23 no acepta BDD-03, BDD-04 ni RF-03. El siguiente criterio es probar con voz remota confirmada y comparar el peak meter de sesión con process-loopback, descartando los bloques de audio; TDD conserva el plan detallado.
 
@@ -437,27 +444,79 @@ Y mantiene los resultados como diagnósticos de la sesión, sin persistir audio 
 
 **Estado:** evidencia sintética exploratoria parcial; pendiente la validación con voz humana real. En la secuencia TTS A/B/A/B, la repetición asignó los cuatro turnos a dos IDs distintos consistentemente (4/4), pero esto no establece estabilidad con voz real ni sesiones más largas. Se midió la primera aparición de segmentos desde el bloque que contenía su fin (p50 369.9 ms, p95 553.2 ms); no se detectó el fin acústico real ni se midió la latencia final sincronizada. No hay umbral aceptado de latencia o estabilidad. Estos resultados servirán para comparar la propuesta experimental, no para declarar Sortformer aceptado ni para sustituir DEC-11.
 
+### BDD-22 — Indicador provisional muestra el RMS del último chunk por origen
+
+**Requisitos/decisión relacionados:** RF-01, RF-02, RF-06, RF-07, RNF-02, RNF-06, DEC-17.
+
+**Estado:** observabilidad provisional implementada; las pruebas unitarias y de UI offscreen pasan. No es aceptación de producto ni un requisito nuevo. El indicador reutiliza el RMS y la disposición calculados por chunk, sin cambiar el gate de 0.008. La integración/captura Windows real sigue pendiente.
+
+```gherkin
+Dada una sesión activa con indicadores separados para Teams y micrófono
+Y todavía no se ha recibido ningún chunk de una fuente
+Cuando se muestra el indicador de esa fuente
+Entonces se distingue el estado «sin chunk» de cualquier chunk cuyo RMS sea cero
+Y no se muestra un valor anterior ni un historial de valores
+
+Dado que se recibe un chunk de una fuente con RMS cero
+Y no hay una emisión ASR activa para esa fuente
+Cuando se actualiza su indicador
+Entonces muestra el RMS cero y que el chunk se omitió por el gate
+Y no llama al ASR para ese chunk
+Y no lo describe como voz
+
+Dado que se recibe un chunk de una fuente con RMS positivo menor que 0.008
+Y no hay una emisión ASR activa para esa fuente
+Cuando se actualiza su indicador
+Entonces muestra el RMS del último chunk, señala que está bajo el gate y que se omitió
+Y ese chunk no se envía al ASR
+Y no lo describe como voz
+
+Dado que ya hay una emisión ASR activa para una fuente
+Cuando se recibe un chunk posterior con RMS cero o positivo menor que 0.008
+Entonces el indicador muestra el RMS y que ese chunk se envió al ASR como contexto para endpointing
+Y no infiere la disposición solo a partir del valor RMS
+Y no lo describe como voz
+
+Dado que se recibe un chunk de una fuente con RMS igual o mayor que 0.008
+Cuando se actualiza su indicador
+Entonces muestra el RMS y que ese chunk se envía al ASR
+Y refleja la disposición real del chunk
+Y no afirma que el chunk contenga voz inteligible ni reconocida
+
+Dado que Teams y el micrófono reciben chunks con RMS distintos
+Cuando se actualiza el indicador de una fuente
+Entonces solo cambia el indicador correspondiente a esa fuente
+Y los estados y valores de Teams y micrófono no se cruzan
+
+Dado que el usuario detiene la sesión o cierra Babel
+Cuando se descartan los datos temporales de la sesión
+Entonces ambos indicadores vuelven al estado sin chunk/inactivo
+Y no queda guardado el valor RMS actual ni un historial en memoria persistente, logs o archivos
+```
+
+**Límites y trazabilidad TDD:** el valor representa el RMS del último chunk recibido por cada origen; la disposición mostrada es la que tomó el consumidor, no se infiere del RMS. Las tres pruebas T-56 pasan con audio sintético y dobles: omite RMS 0/0.004 antes de una emisión, envía exactamente 0.008 y envía RMS 0/0.004 durante una emisión activa para endpointing; la UI comprueba valores y decisiones separados, endpointing para RMS bajo enviado y reset al detener/cerrar. No se fija tiempo de actualización ni se altera el umbral. No valida captura real ni que haya voz; inspección de disco/logs y prueba process-loopback siguen pendientes.
+
 ## 3. Resumen de cobertura y brechas
 
 | Requisito | Cobertura BDD | Estado |
 |---|---|---|
-| RF-01 | BDD-01, BDD-04, BDD-07, BDD-11 | Parcial: pruebas unitarias/UI con dobles verifican estados distintos bajo/sobre el gate y resistencia al evento tardío del micrófono; falta verificarlo con captura real en Windows. |
-| RF-02 | BDD-02, BDD-03, BDD-04, BDD-11, BDD-17 | Parcial: T-55 alimentó en paralelo dos consumidores Babel independientes con TTS, y T-23 observó muestras PCM muy bajas del PID raíz de Teams 46308. Esto no prueba captura de voz real por WASAPI/process-loopback ni procedencia de segmentos de llamada; falta validar fuentes reales separadas. |
+| RF-01 | BDD-01, BDD-04, BDD-07, BDD-11, BDD-22 | Parcial: T-56 verifica con datos sintéticos/UI offscreen la omisión/envío efectivo y muestra RMS por origen, incluido endpointing. Falta verificar captura y voz real en Windows; el indicador no es criterio de aceptación de voz. |
+| RF-02 | BDD-02, BDD-03, BDD-04, BDD-11, BDD-17, BDD-22 | Parcial: T-55 alimentó consumidores separados con TTS; T-56 comprueba que los indicadores Teams/micrófono no se cruzan con eventos sintéticos. Ninguna prueba demuestra captura de voz real por WASAPI/process-loopback ni procedencia de segmentos de llamada. |
 | RF-03 | BDD-03, BDD-04 | Exclusión de otras aplicaciones sigue pendiente de una prueba simultánea. T-23 no comparó otra aplicación y no acepta RF-03. |
 | RF-04 | BDD-05, BDD-16, BDD-17, BDD-18 | Parcial: el smoke NeMo/Babel/MT con TTS en RAM produjo dos finales traducidos por cada uno de los dos consumidores independientes en ambas direcciones; falta verificar la propagación de la dirección UI→ASR/MT. En la sesión integrada real de 20 s hubo 0 hipótesis/finales. Calidad, latencia y recorrido con voz de llamada siguen sin validar. |
 | RF-05 | BDD-06 | BLOCKED: la revisión documental es parcial; no pasa aceptación de llamada real hasta una prueba reproducible de identidad y correlación. |
-| RF-06 | BDD-07, BDD-08, BDD-09, BDD-10, BDD-17, BDD-18, BDD-19, BDD-20, BDD-21 | Cubierto como descarte de audio, mensajes, estado ASR incremental, nombre local y etiquetas, y ausencia de historial; los escenarios de evaluación Sortformer exigen datos efímeros. Falta verificar almacenamiento real. |
-| RF-07 | BDD-07, BDD-08, BDD-09, BDD-10, BDD-17, BDD-18, BDD-19, BDD-20, BDD-21 | Cubierto como prohibición observable de guardar contenido y metadatos del fallback; verificar que no haya escrituras indirectas. |
+| RF-06 | BDD-07, BDD-08, BDD-09, BDD-10, BDD-17, BDD-18, BDD-19, BDD-20, BDD-21, BDD-22 | Cubierto parcialmente: BDD-22 limpia ambos indicadores al parar/cerrar y T-56 lo comprueba en UI offscreen. Descarte de buffers reales y verificación de ausencia de escrituras indirectas siguen pendientes. |
+| RF-07 | BDD-07, BDD-08, BDD-09, BDD-10, BDD-17, BDD-18, BDD-19, BDD-20, BDD-21, BDD-22 | El código mantiene RMS/disposición como eventos y valores de UI efímeros, sin historial ni escritura añadida; T-56 verifica reset con dobles. Inspección de disco, temporales y logs para excluir escrituras indirectas sigue pendiente. |
 | RF-08 | BDD-10, BDD-19, BDD-20, BDD-21 | Sherpa con embeddings por ventana, campo de nombre local y color estable por etiqueta permanece como prototipo DEC-11. Sortformer es solo un candidato de evaluación CPU; el 4/4 de IDs consistentes solo se observó con una secuencia sintética. Voz humana/Teams, estabilidad real, solapamiento, aislamiento y relación con DEC-11 siguen pendientes. Ninguna etiqueta satisface RF-05. |
-| RF-09 | BDD-11, BDD-12, BDD-13 | Parcial: pruebas unitarias/UI con dobles verifican los estados bajo/sobre el gate, el diagnóstico seguro de error process-loopback y un fallo sintético en `stream.push` que identifica origen/etapa sin exponer la excepción. Faltan captura real y validación de retraso, saturación/pérdida, recuperación y errores en llamadas. BDD-12 refleja la política provisional para esta build, aún no confirmada por el usuario como requisito de producto; ASR en una llamada real de Teams no está validado. |
+| RF-09 | BDD-11, BDD-12, BDD-13, BDD-22 | Parcial: T-56 verifica con dobles la disposición por gate y durante endpointing; captura real, retraso, saturación/pérdida, recuperación y errores en llamadas siguen pendientes. BDD-12 refleja una política provisional de esta build. |
 | RNF-01 | BDD-05, BDD-14, BDD-15, BDD-16, BDD-17, BDD-18, BDD-19, BDD-20 | Cubierto para mantener ASR/MT local: `--paced` usa dos consumidores Babel simultáneos con streams independientes del reconocedor en CPU, TTS en RAM, sin GPU ni servidor. `nemo-speech doctor` solo enumeró CPU en el i5-13400F disponible; el portátil Core Ultra no está aquí y no se ha probado NPU. No añadir inferencia ni servicios remotos. |
-| RNF-02 | BDD-02, BDD-11, BDD-12, BDD-13, BDD-17 | Parcial: los tests unitarios/UI con dobles verifican los estados del gate, el orden frente al evento tardío del micrófono, un fallo sintético de reconocimiento con fuente/etapa visibles y el diagnóstico process-loopback con HRESULT. La sesión integrada de 20 s no reportó errores ni saturación, pero no produjo texto. Estabilidad en captura real, callback, reconexión, recuperación y carga siguen pendientes. La conducta provisional de cola llena está descrita en BDD-12. |
+| RNF-02 | BDD-02, BDD-11, BDD-12, BDD-13, BDD-17, BDD-22 | Parcial: las pruebas unitarias/UI verifican gate, fuente, disposición mostrada y limpieza; no prueban Windows. La sesión integrada previa de 20 s no produjo texto. Captura real, reconexión, recuperación y carga siguen pendientes. |
 | RNF-03 | — | Sin escenario BDD: es una restricción de diseño que se comprueba en revisión técnica/TDD. |
 | RNF-04 | BDD-14, BDD-15, BDD-16, BDD-19, BDD-21 | Cubierto como evaluación reproducible sin umbrales inventados. Hardware, modelo y aceptación cuantitativa siguen pendientes. No hay exportación oficial Nemotron para NPU identificada ni ejecución ASR en NPU probada; la exportación comunitaria estática es hipótesis sin probar y las formas dinámicas NPU citadas solo tienen validación de vista previa en visión. Los tiempos sintéticos de primera aparición se miden desde el bloque que contiene el fin, no desde el fin acústico, por lo que la latencia final sincronizada sigue sin medir. |
 | RNF-05 | — | Sin escenario BDD para distribución; licencias y empaquetado quedan pendientes antes de redistribuir. |
-| RNF-06 | BDD-11, BDD-12, BDD-13, BDD-14, BDD-15, BDD-16, BDD-17, BDD-18, BDD-19, BDD-20, BDD-21 | Cubierto para distinguir medidas observadas de garantías. Suite 37/37, T-08 diagnóstico sintético, T-34 ASR simulado, T-55 sintético (dos finales traducidos por fuente/dirección) y T-23 (muestras de nivel muy bajo, sin habla confirmada) no validan captura de voz WASAPI/Teams, ASR→MT de llamada real, calidad/latencia real, aislamiento, Core Ultra/NPU/OpenVINO ni RF-05. |
+| RNF-06 | BDD-11, BDD-12, BDD-13, BDD-14, BDD-15, BDD-16, BDD-17, BDD-18, BDD-19, BDD-20, BDD-21, BDD-22 | T-56 no fija ni mide latencia de actualización. T-08, T-34, T-55 y T-56 usan dobles o TTS sintética; no validan captura de voz real, ASR→MT de llamada, calidad/latencia, aislamiento, Core Ultra/NPU/OpenVINO ni RF-05. |
 
-No hay escenarios sin requisito o decisión identificados. BDD-04 concreta el error de captura permitido por RF-01..03; BDD-11/13/17 cubren estados de señal, errores del pipeline y condiciones de aceptación aún pendientes; BDD-07/08/12 el descarte/visibilidad al detener, cerrar o saturarse. BDD-12 describe la política provisional de esta build; puede cambiar y no equivale a confirmación del usuario como requisito de producto. BDD-14..16 cubren la prueba CPU/NPU de DEC-13/14; BDD-17/18 cubren el prototipo ASR CPU/C ABI de DEC-15; BDD-19..21 cubren solo la evaluación experimental de Sortformer de DEC-16, sin seleccionar reemplazo de Sherpa/DEC-11. La repetición sintética observó IDs consistentes 4/4; no valida estabilidad con voz humana/Teams ni latencia final desde el fin acústico. RF-05 sigue bloqueado. La validación de aislamiento frente a otra aplicación y la ejecución en Core Ultra también siguen pendientes.
+No hay escenarios sin requisito o decisión identificados. BDD-04 concreta el error de captura permitido por RF-01..03; BDD-11/13/17 cubren estados de señal, errores del pipeline y condiciones de aceptación pendientes; BDD-07/08/12 el descarte al detener/cerrar/saturarse. BDD-12 es provisional. BDD-14..16 cubren la prueba CPU/NPU; BDD-17/18 el prototipo ASR CPU/C ABI; BDD-19..21 la evaluación experimental de Sortformer. BDD-22 implementa observabilidad provisional, no aceptación; T-56 cubre con pruebas sintéticas disposición y limpieza. Falta validación manual Windows. RF-05 sigue bloqueado; también faltan aislamiento y ejecución Core Ultra.
 
 ## 4. Decisiones que afectan a aceptación o ejecución
 
@@ -469,8 +528,9 @@ No hay escenarios sin requisito o decisión identificados. BDD-04 concreta el er
 | DEC-12 | Propuesta operativa provisional del coordinador para esta build, no confirmada por el usuario como requisito de producto y reversible: al saturarse la cola, conservar audio reciente, descartar bloques antiguos pendientes, marcar la discontinuidad, avisar visiblemente de la posible pérdida de frases y mantener activa la sesión. No fija umbral de latencia ni garantiza conservación sin pérdidas. | BDD-12 expresa el comportamiento objetivo provisional de esta build. Puede revisarse tras observar el comportamiento y las mediciones; no atribuir al usuario su aprobación como requisito de producto. |
 | DEC-13 | Preferencia confirmada para esta ronda: excluir GPU dedicada y priorizar la evaluación de Intel NPU con OpenVINO. El usuario indicó Intel Core Ultra; el SKU/generación exactos, compatibilidad y aceleración real siguen pendientes. | `nemo-speech doctor` solo enumera CPU en el i5-13400F disponible; el portátil Core Ultra no está aquí. BDD-14 comprueba el dispositivo real cuando haya hardware y evita llamar NPU a una ejecución CPU. BDD-15 compara rutas solo con hardware identificado y sin umbrales de aceptación inventados. |
 | DEC-14 | Hipótesis técnica propuesta: evaluar ASR online modular por componentes, con encoder en Intel NPU vía OpenVINO y decoder/joiner pequeños en CPU si la combinación está soportada. No hay modelo ni partición seleccionados; Ollama y Whisper no son motores de la ruta evaluada. | No se encontró exportación oficial Nemotron para OpenVINO/NPU. La exportación comunitaria revisada solo sugiere formas estáticas y no se ha probado; el soporte de formas dinámicas NPU está en vista previa y la validación consultada es de visión, no ASR. No aceptar ni recomendar la migración. BDD-14..15 siguen pendientes de hardware/modelo y ejecución demostrable; BDD-16 registra el candidato bilingüe de DEC-15 para CPU, no para producción ni para desbloquear NPU. |
-| DEC-15 | NeMo-Speech.cpp v0.2.0 por C ABI/CPU dentro del proceso está integrado en el prototipo; usa el modelo Q8_0 `nvidia/nemotron-3.5-asr-streaming-0.6b`, sin GPU ni servidor. | BDD-16 verifica la evidencia bilingüe declarada; BDD-17/18 describen el recorrido integrado y sus criterios aún no satisfechos con voz de llamada. Reporte actual: 37/37 pruebas, incluidas dos de T-34 que verifican parcialmente un fallo sintético de ASR con origen/etapa visibles y tres pruebas T-08 de diagnóstico process-loopback seguro con dobles. El smoke `--paced` con TTS en RAM alimentó en paralelo dos consumidores Babel (Teams/micrófono), con streams independientes del reconocedor, y produjo dos mensajes finales traducidos por fuente en cada dirección EN→ES/ES→EN en CPU/i5-13400F. En el flujo remoto sintético, el primer mensaje corto quedó «Voz sin clasificar» y el segundo «Participante 1»; no demuestra estabilidad. Esto no prueba captura WASAPI/Teams ni explica la sesión real previa de 20 s con 0 hipótesis/finales; no hubo nueva llamada real. No se acepta ASR→MT en llamada, aislamiento RF-03, calidad/latencia real, Core Ultra/NPU ni RF-05. |
+| DEC-15 | NeMo-Speech.cpp v0.2.0 por C ABI/CPU dentro del proceso está integrado en el prototipo; usa el modelo Q8_0 `nvidia/nemotron-3.5-asr-streaming-0.6b`, sin GPU ni servidor. | BDD-16 verifica la evidencia bilingüe declarada; BDD-17/18 describen el recorrido integrado y sus criterios aún no satisfechos con voz de llamada. Reporte actual: 40/40 pruebas, incluidas dos de T-34 que verifican parcialmente un fallo sintético de ASR con origen/etapa visibles y tres pruebas T-08 de diagnóstico process-loopback seguro con dobles. El smoke `--paced` con TTS en RAM alimentó en paralelo dos consumidores Babel (Teams/micrófono), con streams independientes del reconocedor, y produjo dos mensajes finales traducidos por fuente en cada dirección EN→ES/ES→EN en CPU/i5-13400F. En el flujo remoto sintético, el primer mensaje corto quedó «Voz sin clasificar» y el segundo «Participante 1»; no demuestra estabilidad. Esto no prueba captura WASAPI/Teams ni explica la sesión real previa de 20 s con 0 hipótesis/finales; no hubo nueva llamada real. No se acepta ASR→MT en llamada, aislamiento RF-03, calidad/latencia real, Core Ultra/NPU ni RF-05. |
 | DEC-16 | Evaluación propuesta de la API nativa streaming Sortformer en CPU para diarización acústica local y etiquetas pseudónimas; no integra ni selecciona motor de diarización ni sustituye Sherpa/DEC-11. | BDD-19 registra la repetición del smoke sintético (14.31 s TTS, 3.51 s acumulados en `push`, 14.65 s transcurridos, RTF de `push` 0.25×; IDs `[1, 2]`, cinco segmentos; p50/p95 de `push` 1.1/314.6 ms; primera aparición de segmentos p50/p95 369.9/553.2 ms desde el bloque que contenía su fin). Los cuatro turnos sintéticos A/B/A/B se asignaron consistentemente (4/4) a dos IDs. BDD-20 sigue pendiente con voz real de Teams. BDD-21 tiene solo evidencia sintética exploratoria: no se midió fin acústico/latencia final ni se estableció estabilidad con voz real. Sin umbrales aprobados, no se afirma aceptación, tiempo real ni RF-05. Revisar la licencia OpenMDW 1.1 y redistribución del peso antes de distribuir. |
+| DEC-17 | Propuesta provisional implementada: indicador efímero por origen con RMS del último chunk y disposición real (omitido/enviado); no altera 0.008 ni infiere voz, no crea criterio de aceptación ni guarda historial. | BDD-22 y las tres pruebas T-56 verifican consumidor/UI con datos sintéticos, incluyendo bajo gate durante endpointing y limpieza al parar/cerrar. La validación manual con process-loopback y micrófono reales sigue pendiente; no se fija latencia de actualización. |
 | DEC-05 | Confirmada: dirección ES↔EN seleccionable por sesión, sin valor predeterminado. | El selector está implementado; falta comprobar con voz la propagación a ASR y MT. La calidad de modelos sigue pendiente. |
 | DEC-06 | Python 3.12.10 y dependencias directas están fijados; imports comprobados en el entorno local. | Falta verificar una instalación limpia desde el lock en otro equipo Windows. No se prescribe un modelo ASR predeterminado. |
 | DEC-07 | Validar process-loopback con Teams y el micrófono en dispositivos/clientes objetivo. | BDD-02..04 requieren integración real antes de declarar captura completa. La implementación usa PID raíz + `INCLUDE_TREE`, PCM16 estéreo a 44.1 kHz; se vieron descendientes WebView2, pero no se verificó PID de sesión de audio ni peak meter. T-23 observó muestras de magnitud 1 en el PID 46308, con RMS por paquete p50/p95/máximo 0.000015 y pico PCM 1, menor que el gate 0.008; sin voz confirmada, no demuestra fallo ni aceptación de la captura/aislamiento. El issue #414 es un reporte individual no confirmado, no una conclusión sobre Babel. Siguiente prueba: voz confirmada y comparación de peak meter por sesión con process-loopback; descartar audio y retener solo medidas efímeras. No se guardaron audio ni texto; TDD conserva el plan detallado. |

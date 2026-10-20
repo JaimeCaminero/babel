@@ -3,9 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from threading import Event, Thread
-import unittest
 import time
+import unittest
+from threading import Event, Thread
+from unittest.mock import patch
 
 import numpy as np
 
@@ -76,6 +77,18 @@ class _FailingRecognizer(_Recognizer):
         return stream
 
 
+class _SequenceResampler:
+    def __init__(self, levels: list[float]) -> None:
+        self._levels = iter(levels)
+
+    def resample_chunk(self, samples: np.ndarray, last: bool = False) -> np.ndarray:
+        try:
+            level = next(self._levels)
+        except StopIteration:
+            return np.empty(0, dtype=np.float32)
+        return np.full(2560, level, dtype=np.float32)
+
+
 class _Translator:
     def __init__(self) -> None:
         self.calls: list[tuple[str, TranslationDirection]] = []
@@ -111,6 +124,86 @@ def audio_block(
 
 
 class LiveSessionAudioRoutingTests(unittest.TestCase):
+    def test_audio_level_reports_rms_and_actual_disposition_before_emission(self) -> None:
+        session = make_session()
+        recognizer = _Recognizer()
+        translator = _Translator()
+        resampler = _SequenceResampler([0.0, 0.004, 0.008])
+        worker = Thread(
+            target=session._consume_source,
+            args=(AudioSource.TEAMS, recognizer, translator, None),
+            daemon=True,
+        )
+        events: list[SessionEvent] = []
+        with patch(
+            "babel.application.live_microphone.soxr.ResampleStream",
+            return_value=resampler,
+        ):
+            worker.start()
+            for index in range(3):
+                session._on_teams_audio_block(audio_block(1.0 + index * 0.16, amplitude=0))
+
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    event = session.events.get(timeout=0.05)
+                except Exception:
+                    continue
+                events.append(event)
+                if sum(item.kind == "audio_level" for item in events) == 3:
+                    break
+            session._stop.set()
+            worker.join(timeout=1)
+
+        levels = [event for event in events if event.kind == "audio_level"]
+        self.assertEqual(len(levels), 3)
+        self.assertTrue(all(event.source is AudioSource.TEAMS for event in levels))
+        self.assertEqual([event.asr_submitted for event in levels], [False, False, True])
+        self.assertAlmostEqual(levels[0].signal_rms, 0.0)
+        self.assertAlmostEqual(levels[1].signal_rms, 0.004)
+        self.assertAlmostEqual(levels[2].signal_rms, 0.008)
+        self.assertEqual(recognizer.streams[0].calls, 1)
+        self.assertFalse(worker.is_alive())
+
+    def test_below_gate_audio_is_sent_during_an_active_emission_for_endpointing(self) -> None:
+        session = make_session()
+        recognizer = _Recognizer()
+        translator = _Translator()
+        resampler = _SequenceResampler([0.008, 0.0, 0.004])
+        worker = Thread(
+            target=session._consume_source,
+            args=(AudioSource.TEAMS, recognizer, translator, None),
+            daemon=True,
+        )
+        events: list[SessionEvent] = []
+        with patch(
+            "babel.application.live_microphone.soxr.ResampleStream",
+            return_value=resampler,
+        ):
+            worker.start()
+            for index in range(3):
+                session._on_teams_audio_block(audio_block(2.0 + index * 0.16, amplitude=0))
+
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    event = session.events.get(timeout=0.05)
+                except Exception:
+                    continue
+                events.append(event)
+                if sum(item.kind == "audio_level" for item in events) == 3:
+                    break
+            session._stop.set()
+            worker.join(timeout=1)
+
+        levels = [event for event in events if event.kind == "audio_level"]
+        self.assertEqual(len(levels), 3)
+        self.assertEqual([event.asr_submitted for event in levels], [True, True, True])
+        self.assertAlmostEqual(levels[1].signal_rms, 0.0)
+        self.assertAlmostEqual(levels[2].signal_rms, 0.004)
+        self.assertEqual(recognizer.streams[0].calls, 3)
+        self.assertFalse(worker.is_alive())
+
     def test_teams_capture_failure_publishes_safe_stage_and_code(self) -> None:
         session = make_session()
 

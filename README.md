@@ -7,7 +7,7 @@ El ASR del prototipo usa NeMo-Speech.cpp v0.2.0 mediante su C ABI, dentro del pr
 ## Estado comprobado
 
 - La interfaz, selección explícita EN→ES o ES→EN, dos colas y streams de ASR separados, hipótesis provisionales y traducción de resultados confirmados están implementados.
-- La suite `unittest` pasa 37/37 pruebas. Incluye pruebas sintéticas de los gates y la UI, además de tres pruebas T-08 de diagnóstico seguro de process-loopback y dos pruebas que fuerzan un fallo del ASR y verifican que Babel identifica origen/etapa sin mostrar el detalle nativo.
+- La suite `unittest` pasa 40/40 pruebas. Incluye pruebas sintéticas de los gates/UI, tres pruebas T-08 de diagnóstico process-loopback, dos pruebas de error ASR y tres pruebas T-56 de RMS/disposición por origen y limpieza. No demuestra voz real ni captura de Teams.
 - El adaptador real cargó la DLL NeMo y el modelo Q8_0 en CPU. `tools/nemo_streaming_smoke.py --paced` procesó TTS efímera a bloques de 160 ms en los consumidores de Teams y micrófono simultáneamente: obtuvo dos mensajes finales traducidos por fuente, tanto EN→ES como ES→EN. Es evidencia sintética de ASR/MT y streams concurrentes; no prueba captura WASAPI ni una llamada real.
 - En el clip inglés sintético, la sonda del adaptador midió 80 ms de mediana y 90 ms en p95 por envío de bloque y lectura de resultados, en este PC Intel Core i5-13400F. La cifra no es latencia de extremo a extremo de Teams ni pronóstico para el Core Ultra 7.
 - Una sonda efimera de process-loopback de 10 s observo muestras PCM no nulas en 997/997 paquetes, pero ninguna alcanzo magnitud 262 (aprox. RMS normalizado 0,008); no se confirmo habla. Una sesion integrada anterior de 20 s obtuvo cero hipotesis y cero mensajes finales. No se ha repetido una llamada real despues del ajuste estereo ni se ha validado ASR con voz de Teams.
@@ -72,7 +72,7 @@ $env:BABEL_NEMO_SPEECH_HOME = "C:\ruta\a\NeMoSpeech"
 4. Babel actualiza una tarjeta provisional mientras reconoce. Cuando el ASR confirma el segmento, añade su traducción local. Una pausa de aproximadamente 800 ms permite cerrar una frase; ese ajuste aún requiere probarse en una llamada real.
 5. Pulsa **Detener y descartar** para borrar mensajes y buffers temporales.
 
-Si process-loopback falla, Babel informa del error y se detiene; no pasa a capturar todo el audio del ordenador. En la interfaz, las muestras bajo el gate RMS aparecen como senal baja y no se envian al ASR; los bloques sobre el gate se envian al ASR local. Ninguno de esos estados confirma que haya voz inteligible. Si una cola se satura, la app avisa de que puede faltar parte de una frase.
+Si process-loopback falla, Babel informa del error y se detiene; no captura todo el audio del ordenador. La interfaz muestra, por separado para Teams y el micrófono, el RMS del último bloque y si realmente se omitió o se envió al ASR. Antes de una emisión ASR activa, RMS menor que 0.008 se omite; durante una emisión activa, también se envían bloques bajos para cerrar la frase. RMS igual o mayor que 0.008 se envía. El nivel no confirma voz inteligible. Si una cola se satura, la app avisa de que puede faltar parte de una frase.
 
 Para comprobar únicamente que Teams entrega señal aislada, hay una sonda que cuenta paquetes y no guarda audio:
 

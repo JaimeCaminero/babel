@@ -19,7 +19,11 @@ from PySide6.QtWidgets import (
 )
 
 from babel.adapters.audio.windows.wasapi_microphone import InputDevice, list_wasapi_microphones
-from babel.application.live_microphone import LiveMicrophoneSession, SessionEvent
+from babel.application.live_microphone import (
+    MIN_VOICE_RMS,
+    LiveMicrophoneSession,
+    SessionEvent,
+)
 from babel.domain.types import AudioSource, TranscriptMessage, TranslationDirection
 
 
@@ -163,6 +167,19 @@ class MainWindow(QMainWindow):
         buttons.addStretch(1)
         buttons.addWidget(self._state_label)
         controls_layout.addLayout(buttons)
+
+        audio_levels = QHBoxLayout()
+        self._teams_audio_level = QLabel("Teams: sin chunk")
+        self._teams_audio_level.setObjectName("teamsAudioLevel")
+        self._microphone_audio_level = QLabel("Micrófono: sin chunk")
+        self._microphone_audio_level.setObjectName("microphoneAudioLevel")
+        for indicator in (self._teams_audio_level, self._microphone_audio_level):
+            indicator.setStyleSheet("color: #526778; font-size: 9pt;")
+            indicator.setToolTip(
+                "RMS del último bloque y decisión de envío al ASR. El nivel no detecta voz."
+            )
+            audio_levels.addWidget(indicator, 1)
+        controls_layout.addLayout(audio_levels)
         page.addWidget(controls)
 
         self._start_button.clicked.connect(self._start_session)
@@ -239,6 +256,7 @@ class MainWindow(QMainWindow):
             return
 
         self._clear_messages()
+        self._reset_audio_levels()
         self._teams_signal_reported = False
         self._degraded_sources.clear()
         self._terminal_message = None
@@ -263,6 +281,7 @@ class MainWindow(QMainWindow):
         if self._session is not None:
             self._session.stop_and_discard()
         self._clear_messages()
+        self._reset_audio_levels()
         self._active_local_user_name = ""
         self._user_name_input.clear()
         self._user_name_input.setEnabled(True)
@@ -289,6 +308,13 @@ class MainWindow(QMainWindow):
                 self._teams_status.setText("Teams: process-loopback activo; etiquetas locales")
                 if not self._teams_signal_reported:
                     self._state_label.setText("Esperando voz de Teams")
+            elif (
+                event.kind == "audio_level"
+                and event.source is not None
+                and event.signal_rms is not None
+                and event.asr_submitted is not None
+            ):
+                self._set_audio_level(event.source, event.signal_rms, event.asr_submitted)
             elif event.kind == "teams_signal_below_asr_gate":
                 self._teams_signal_reported = True
                 if AudioSource.TEAMS not in self._degraded_sources:
@@ -374,6 +400,7 @@ class MainWindow(QMainWindow):
                     )
             elif event.kind == "stopped":
                 self._session = None
+                self._reset_audio_levels()
                 self._user_name_input.clear()
                 self._user_name_input.setEnabled(True)
                 self._start_button.setEnabled(True)
@@ -458,6 +485,23 @@ class MainWindow(QMainWindow):
         self._speaker_colors.clear()
         self._hypothesis_cards.clear()
 
+    def _set_audio_level(self, source: AudioSource, rms: float, asr_submitted: bool) -> None:
+        indicator = (
+            self._teams_audio_level
+            if source is AudioSource.TEAMS
+            else self._microphone_audio_level
+        )
+        gate_state = "sobre gate" if rms >= MIN_VOICE_RMS else "bajo gate"
+        disposition = "enviado al ASR" if asr_submitted else "omitido por gate"
+        if asr_submitted and rms < MIN_VOICE_RMS:
+            disposition += " (endpointing)"
+        prefix = "Teams" if source is AudioSource.TEAMS else "Micrófono"
+        indicator.setText(f"{prefix}: RMS {rms:.6f} · {gate_state} · {disposition}")
+
+    def _reset_audio_levels(self) -> None:
+        self._teams_audio_level.setText("Teams: sin chunk")
+        self._microphone_audio_level.setText("Micrófono: sin chunk")
+
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         self._poll_timer.stop()
         if self._session is not None:
@@ -467,6 +511,7 @@ class MainWindow(QMainWindow):
             self._session = None
         self._user_name_input.clear()
         self._clear_messages()
+        self._reset_audio_levels()
         super().closeEvent(event)
 
 
