@@ -46,6 +46,8 @@ class SessionEvent:
     message: TranscriptMessage | None = field(default=None, repr=False)
     source: AudioSource | None = None
     hypothesis_text: str | None = field(default=None, repr=False)
+    failure_stage: str | None = None
+    failure_code: int | None = None
 
 
 class LiveMicrophoneSession:
@@ -214,6 +216,7 @@ class LiveMicrophoneSession:
         speaker_audio_samples = 0
         last_hypothesis = ""
         utterance_timestamp: float | None = None
+        failure_stage = "initialize"
         try:
             stream = recognizer.open_stream(language_code)
             while not self._stop.is_set():
@@ -223,6 +226,7 @@ class LiveMicrophoneSession:
                     continue
 
                 if block.discontinuity:
+                    failure_stage = "reinitialize"
                     if stream is not None:
                         stream.close()
                     stream = recognizer.open_stream(language_code)
@@ -235,6 +239,7 @@ class LiveMicrophoneSession:
                     utterance_timestamp = None
                     self._publish(SessionEvent("hypothesis_clear", source=source))
 
+                failure_stage = "prepare_audio"
                 mono = self._to_mono_float(block)
                 rate_key = (block.sample_rate, block.channels)
                 if resampler is None or resample_rate != rate_key:
@@ -292,6 +297,7 @@ class LiveMicrophoneSession:
                         # starts, keep trailing silence flowing so NeMo can endpoint.
                         continue
 
+                    failure_stage = "recognize"
                     results = stream.push(chunk, STREAM_SAMPLE_RATE)
                     if self._stop.is_set() or self._discard.is_set():
                         break
@@ -358,7 +364,13 @@ class LiveMicrophoneSession:
                         speaker_audio_samples = 0
                         utterance_timestamp = None
         except Exception:
-            self._publish(SessionEvent("asr_error", source=source))
+            self._publish(
+                SessionEvent(
+                    "asr_error",
+                    source=source,
+                    failure_stage=failure_stage,
+                )
+            )
             self._stop.set()
         finally:
             pending_samples = np.empty(0, dtype=np.float32)
@@ -424,8 +436,19 @@ class LiveMicrophoneSession:
                 self._queue_overrun_reported.add(source)
                 self._publish(SessionEvent("audio_queue_overrun", source=source))
 
-    def _on_teams_capture_error(self) -> None:
-        self._publish(SessionEvent("teams_capture_error", source=AudioSource.TEAMS))
+    def _on_teams_capture_error(
+        self,
+        failure_stage: str = "read_audio",
+        failure_code: int | None = None,
+    ) -> None:
+        self._publish(
+            SessionEvent(
+                "teams_capture_error",
+                source=AudioSource.TEAMS,
+                failure_stage=failure_stage,
+                failure_code=failure_code,
+            )
+        )
         self._stop.set()
 
     @staticmethod

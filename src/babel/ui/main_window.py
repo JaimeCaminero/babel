@@ -319,7 +319,27 @@ class MainWindow(QMainWindow):
                 self._teams_detail.setText(
                     "No se pudo captar audio del proceso de Teams. Babel no cambia a la salida global del ordenador."
                 )
-                self._terminal_message = "No se pudo captar Teams; sesión detenida sin usar audio global"
+                operation = {
+                    "unsupported_platform": "usar process-loopback en este sistema",
+                    "initialize_com": "inicializar COM de Windows",
+                    "select_teams_process": "encontrar el proceso de Teams",
+                    "activate_process_loopback": "activar process-loopback de Teams",
+                    "initialize_audio_client": "configurar el cliente de audio",
+                    "get_capture_service": "abrir el servicio de captura",
+                    "start_capture": "iniciar la captura de Teams",
+                    "read_packet_size": "leer paquetes de audio de Teams",
+                    "read_audio": "leer audio capturado de Teams",
+                    "release_audio_buffer": "liberar un paquete de audio de Teams",
+                }.get(event.failure_stage, "capturar audio del proceso Teams")
+                code = (
+                    f" (código 0x{event.failure_code:08X})"
+                    if event.failure_code is not None
+                    else ""
+                )
+                self._terminal_message = (
+                    f"No se pudo {operation}{code}; sesión detenida. "
+                    "No se captura la salida global del ordenador."
+                )
             elif event.kind == "models_missing":
                 self._terminal_message = (
                     "Falta runtime NeMo, modelo ASR o modelos de traducción; consulta el README"
@@ -327,7 +347,16 @@ class MainWindow(QMainWindow):
             elif event.kind == "capture_error":
                 self._terminal_message = "Error al capturar el micrófono WASAPI"
             elif event.kind == "asr_error":
-                self._terminal_message = "Error al cargar o ejecutar el ASR NeMo local"
+                source = "Teams" if event.source is AudioSource.TEAMS else "micrófono"
+                stage_message = {
+                    "initialize": f"inicializar el ASR NeMo local para {source}",
+                    "reinitialize": f"reiniciar el stream ASR de {source}",
+                    "prepare_audio": f"preparar el audio de {source}",
+                    "recognize": f"reconocer el audio de {source} con el ASR NeMo local",
+                }.get(event.failure_stage, f"ejecutar el ASR local de {source}")
+                if event.source is AudioSource.TEAMS:
+                    self._teams_status.setText("Teams: error de ASR")
+                self._terminal_message = f"Error al {stage_message}; sesión detenida"
             elif event.kind == "translation_error":
                 self._terminal_message = "Error al cargar o ejecutar la traducción local"
             elif event.kind == "audio_queue_overrun":

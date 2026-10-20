@@ -37,6 +37,27 @@ AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000
 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000
 AUDCLNT_BUFFERFLAGS_SILENT = 0x00000002
 
+_PROCESS_LOOPBACK_FAILURE_STAGES = {
+    "CoInitializeEx": "initialize_com",
+    "ActivateAudioInterfaceAsync": "activate_process_loopback",
+    "Activación de process-loopback": "activate_process_loopback",
+    "IAudioClient.Initialize": "initialize_audio_client",
+    "IAudioClient.GetService": "get_capture_service",
+    "IAudioClient.Start": "start_capture",
+    "GetNextPacketSize": "read_packet_size",
+    "IAudioCaptureClient.GetBuffer": "read_audio",
+    "IAudioCaptureClient.ReleaseBuffer": "release_audio_buffer",
+}
+
+
+class ProcessLoopbackError(OSError):
+    """A Windows audio failure reduced to a safe operation code and HRESULT."""
+
+    def __init__(self, failure_stage: str, failure_code: int) -> None:
+        self.failure_stage = failure_stage
+        self.failure_code = failure_code
+        super().__init__(f"Windows audio operation failed (HRESULT 0x{failure_code:08X})")
+
 
 class GUID(ctypes.Structure):
     _fields_ = [
@@ -107,7 +128,8 @@ class WaveFormatEx(ctypes.Structure):
 def check_hr(hr: int, operation: str) -> None:
     if hr < 0:
         code = ctypes.c_uint32(hr).value
-        raise OSError(f"{operation} falló (HRESULT 0x{code:08X})")
+        stage = _PROCESS_LOOPBACK_FAILURE_STAGES.get(operation, "windows_audio")
+        raise ProcessLoopbackError(stage, code)
 
 
 def process_snapshot() -> dict[int, tuple[int, str]]:
@@ -451,10 +473,10 @@ class TeamsProcessLoopbackCapture:
         stop_event: Event,
         on_started: Callable[[], None],
         on_audio_block: Callable[[AudioBlock], None],
-        on_error: Callable[[], None],
+        on_error: Callable[[str, int | None], None],
     ) -> None:
         if sys.platform != "win32":
-            on_error()
+            on_error("unsupported_platform", None)
             return
 
         ole32 = ctypes.OleDLL("ole32")
@@ -465,13 +487,17 @@ class TeamsProcessLoopbackCapture:
         com_initialized = False
         audio_client = 0
         keepalive = None
+        stage = "initialize_com"
         try:
             hr = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
             if hr not in (S_OK, 1):  # S_FALSE also initializes the apartment.
                 check_hr(hr, "CoInitializeEx")
             com_initialized = True
+            stage = "select_teams_process"
             pid = find_teams_root(self.process_id)
+            stage = "activate_process_loopback"
             audio_client, keepalive, _ = activate_process_loopback(pid)
+            stage = "read_audio"
             capture_packets(
                 audio_client,
                 seconds=None,
@@ -480,8 +506,10 @@ class TeamsProcessLoopbackCapture:
                 on_audio_block=on_audio_block,
                 on_started=on_started,
             )
+        except ProcessLoopbackError as error:
+            on_error(error.failure_stage, error.failure_code)
         except Exception:
-            on_error()
+            on_error(stage, None)
         finally:
             try:
                 release_com(audio_client)

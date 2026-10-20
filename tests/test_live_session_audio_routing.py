@@ -63,6 +63,19 @@ class _Recognizer:
         pass
 
 
+class _FailingStream(_Stream):
+    def push(self, samples: np.ndarray, sample_rate: int = 16000) -> list[_Result]:
+        raise RuntimeError("private native diagnostic must not reach the UI")
+
+
+class _FailingRecognizer(_Recognizer):
+    def open_stream(self, language_code: str) -> _FailingStream:
+        self.languages.append(language_code)
+        stream = _FailingStream()
+        self.streams.append(stream)
+        return stream
+
+
 class _Translator:
     def __init__(self) -> None:
         self.calls: list[tuple[str, TranslationDirection]] = []
@@ -98,6 +111,48 @@ def audio_block(
 
 
 class LiveSessionAudioRoutingTests(unittest.TestCase):
+    def test_teams_capture_failure_publishes_safe_stage_and_code(self) -> None:
+        session = make_session()
+
+        session._on_teams_capture_error("read_audio", 0x88890010)
+
+        event = session.events.get_nowait()
+        self.assertEqual(event.kind, "teams_capture_error")
+        self.assertIs(event.source, AudioSource.TEAMS)
+        self.assertEqual(event.failure_stage, "read_audio")
+        self.assertEqual(event.failure_code, 0x88890010)
+        self.assertTrue(session._stop.is_set())
+
+    def test_asr_failure_reports_source_and_safe_stage_without_exception_details(self) -> None:
+        session = make_session()
+        recognizer = _FailingRecognizer()
+        worker = Thread(
+            target=session._consume_source,
+            args=(AudioSource.TEAMS, recognizer, _Translator(), None),
+            daemon=True,
+        )
+        worker.start()
+        session._on_teams_audio_block(audio_block(1.0))
+
+        event = None
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                candidate = session.events.get(timeout=0.05)
+            except Exception:
+                continue
+            if candidate.kind == "asr_error":
+                event = candidate
+                break
+
+        worker.join(timeout=1)
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertIs(event.source, AudioSource.TEAMS)
+        self.assertEqual(event.failure_stage, "recognize")
+        self.assertNotIn("private native diagnostic", repr(event))
+        self.assertFalse(worker.is_alive())
+
     def test_stereo_downmix_preserves_audio_when_channels_cancel_each_other(self) -> None:
         session = make_session()
         left = np.full(2560, 12000, dtype=np.int16)

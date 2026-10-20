@@ -80,6 +80,51 @@ class MainWindowStatusTests(unittest.TestCase):
         window._session = None
         window.close()
 
+    def test_asr_failure_shows_source_and_stage_when_session_stops(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        session.events.put(
+            SessionEvent(
+                "asr_error",
+                source=AudioSource.TEAMS,
+                failure_stage="recognize",
+            )
+        )
+        session.events.put(SessionEvent("stopped"))
+
+        window._poll_events()
+
+        self.assertIn("Teams", window._state_label.text())
+        self.assertIn("reconocer", window._state_label.text().lower())
+        self.assertIn("ASR", window._state_label.text())
+        window._session = None
+        window.close()
+
+    def test_teams_capture_failure_shows_safe_stage_and_hresult(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        session.events.put(
+            SessionEvent(
+                "teams_capture_error",
+                source=AudioSource.TEAMS,
+                failure_stage="read_audio",
+                failure_code=0x88890010,
+            )
+        )
+        session.events.put(SessionEvent("stopped"))
+
+        window._poll_events()
+
+        self.assertIn("Teams", window._state_label.text())
+        self.assertIn("leer", window._state_label.text().lower())
+        self.assertIn("0x88890010", window._state_label.text())
+        window._session = None
+        window.close()
+
     def _window_with_microphone(self) -> MainWindow:
         with patch(
             "babel.ui.main_window.list_wasapi_microphones",

@@ -7,11 +7,11 @@ El ASR del prototipo usa NeMo-Speech.cpp v0.2.0 mediante su C ABI, dentro del pr
 ## Estado comprobado
 
 - La interfaz, selección explícita EN→ES o ES→EN, dos colas y streams de ASR separados, hipótesis provisionales y traducción de resultados confirmados están implementados.
-- La suite `unittest` pasa 32/32 pruebas; incluye pruebas sinteticas del gate de audio y la UI.
+- La suite `unittest` pasa 37/37 pruebas. Incluye pruebas sintéticas de los gates y la UI, además de tres pruebas T-08 de diagnóstico seguro de process-loopback y dos pruebas que fuerzan un fallo del ASR y verifican que Babel identifica origen/etapa sin mostrar el detalle nativo.
 - El adaptador real cargó la DLL NeMo y el modelo Q8_0 en CPU. `tools/nemo_streaming_smoke.py --paced` procesó TTS efímera a bloques de 160 ms en los consumidores de Teams y micrófono simultáneamente: obtuvo dos mensajes finales traducidos por fuente, tanto EN→ES como ES→EN. Es evidencia sintética de ASR/MT y streams concurrentes; no prueba captura WASAPI ni una llamada real.
 - En el clip inglés sintético, la sonda del adaptador midió 80 ms de mediana y 90 ms en p95 por envío de bloque y lectura de resultados, en este PC Intel Core i5-13400F. La cifra no es latencia de extremo a extremo de Teams ni pronóstico para el Core Ultra 7.
 - Una sonda efimera de process-loopback de 10 s observo muestras PCM no nulas en 997/997 paquetes, pero ninguna alcanzo magnitud 262 (aprox. RMS normalizado 0,008); no se confirmo habla. Una sesion integrada anterior de 20 s obtuvo cero hipotesis y cero mensajes finales. No se ha repetido una llamada real despues del ajuste estereo ni se ha validado ASR con voz de Teams.
-- El modelo de embeddings puede mostrar «Participante N» o «Voz sin clasificar». No son nombres de Teams y no separan con fiabilidad cada turno. RF-05, la identificación automática con nombres reales, sigue bloqueada.
+- El modelo de embeddings puede mostrar «Participante N» o «Voz sin clasificar». No son nombres de Teams y no separan con fiabilidad cada turno. En una repetición sintética, el primer mensaje corto quedó sin clasificar y el segundo recibió «Participante 1»; esto no prueba estabilidad. RF-05, la identificación automática con nombres reales, sigue bloqueada.
 - Esta build corre en CPU. OpenVINO/NPU no está implementado ni medido; la prueba requiere el portátil Core Ultra 7, su SKU y su driver.
 
 ## Requisitos
