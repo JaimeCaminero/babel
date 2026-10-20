@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
+from time import monotonic, time as wall_time
 import queue
 from typing import Callable, Iterable
 
@@ -36,6 +37,12 @@ from babel.application.local_models import (
     ModelsMissingError,
     translation_models_exist,
 )
+from babel.application.asr_experiments import (
+    AsrExperimentOptions,
+    SecondPassMetrics,
+    SignalDiagnostics,
+    UtteranceAudioBuffer,
+)
 from babel.domain.types import AudioSource, TranscriptMessage, TranslationDirection
 
 
@@ -47,6 +54,8 @@ PRE_ROLL_CHUNKS = 2
 # Confirmed segments waiting for translation. When full, recognition waits, so the
 # backlog moves to the audio queue, whose losses are reported.
 FINALS_QUEUE_CAPACITY = 32
+# Second-pass audio waiting in the post-processing queue is capped across sources.
+MAX_PENDING_SECOND_PASS_AUDIO_SAMPLES = STREAM_SAMPLE_RATE * 30
 # Pending audio that makes the view warn that a source is behind real time, and the
 # level at which the warning is withdrawn (hysteresis avoids flicker).
 BACKLOG_WARNING_SECONDS = 1.5
@@ -151,9 +160,11 @@ class _SourceState:
     pre_roll: deque = field(default_factory=lambda: deque(maxlen=PRE_ROLL_CHUNKS))
     speaker_audio: deque = field(default_factory=deque)
     speaker_audio_samples: int = 0
+    second_pass_audio: UtteranceAudioBuffer | None = None
     last_hypothesis: str = ""
     utterance_timestamp: float | None = None
     utterance_id: int = 1
+    first_provisional_recorded: bool = False
     failure_stage: str = "initialize"
     behind: bool = False
 
@@ -163,12 +174,17 @@ class _SourceState:
         self.speaker_audio_samples = 0
         self.utterance_timestamp = None
         self.utterance_id += 1
+        self.first_provisional_recorded = False
+        if self.second_pass_audio is not None:
+            self.second_pass_audio.reset()
 
     def discard_audio(self) -> None:
         self.pending_samples = np.empty(0, dtype=np.float32)
         self.pre_roll.clear()
         self.speaker_audio.clear()
         self.speaker_audio_samples = 0
+        if self.second_pass_audio is not None:
+            self.second_pass_audio.reset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +194,8 @@ class _FinalSegment:
     utterance_id: int
     timestamp: float
     speaker_audio: np.ndarray | None = field(default=None, repr=False)
+    second_pass_audio: np.ndarray | None = field(default=None, repr=False)
+    second_pass_queue_limited: bool = False
 
 
 class _TranslationWork:
@@ -187,8 +205,14 @@ class _TranslationWork:
     source is kept, so a slow translation skips stale hypotheses instead of queuing them.
     """
 
-    def __init__(self, capacity: int) -> None:
+    def __init__(
+        self,
+        capacity: int,
+        max_second_pass_samples: int = MAX_PENDING_SECOND_PASS_AUDIO_SAMPLES,
+    ) -> None:
         self._capacity = capacity
+        self._max_second_pass_samples = max_second_pass_samples
+        self._pending_second_pass_samples = 0
         self._condition = Condition()
         self._finals: deque[_FinalSegment] = deque()
         self._hypotheses: dict[AudioSource, tuple[int, str]] = {}
@@ -207,6 +231,16 @@ class _TranslationWork:
                 self._condition.wait(0.05)
             if self._closed or stop.is_set():
                 return
+            if segment.second_pass_audio is not None:
+                samples = int(segment.second_pass_audio.size)
+                if self._pending_second_pass_samples + samples > self._max_second_pass_samples:
+                    segment = replace(
+                        segment,
+                        second_pass_audio=None,
+                        second_pass_queue_limited=True,
+                    )
+                else:
+                    self._pending_second_pass_samples += samples
             self._finals.append(segment)
             self._confirmed_through[segment.source] = segment.utterance_id
             pending = self._hypotheses.get(segment.source)
@@ -229,6 +263,12 @@ class _TranslationWork:
                 self._condition.wait(timeout)
             if self._finals:
                 segment = self._finals.popleft()
+                if segment.second_pass_audio is not None:
+                    self._pending_second_pass_samples = max(
+                        0,
+                        self._pending_second_pass_samples
+                        - int(segment.second_pass_audio.size),
+                    )
                 self._condition.notify_all()
                 return segment
             if self._hypotheses:
@@ -237,8 +277,12 @@ class _TranslationWork:
                 return source, utterance_id, text
             return None
 
-    def close(self) -> None:
+    def close(self, *, discard: bool = False) -> None:
         with self._condition:
+            if discard:
+                self._finals.clear()
+                self._hypotheses.clear()
+                self._pending_second_pass_samples = 0
             self._closed = True
             self._condition.notify_all()
 
@@ -256,6 +300,7 @@ class LiveMicrophoneSession:
         model_preloader: ModelPreloader | None = None,
         output_device: OutputDevice | None = None,
         remote_participant_name: Callable[[], str | None] | None = None,
+        asr_experiments: AsrExperimentOptions | None = None,
     ) -> None:
         if not local_user_name.strip():
             raise ValueError("Escribe el nombre que se mostrará para tu micrófono")
@@ -269,6 +314,18 @@ class LiveMicrophoneSession:
         self.direction = direction
         self.models_dir = models_dir
         self.local_user_name = local_user_name.strip()
+        self.asr_experiments = asr_experiments or AsrExperimentOptions()
+        self._signal_diagnostics = (
+            SignalDiagnostics() if self.asr_experiments.diagnose_signal else None
+        )
+        self._pipeline_metrics = (
+            SecondPassMetrics()
+            if self.asr_experiments.diagnose_signal or self.asr_experiments.second_pass
+            else None
+        )
+        self._second_pass_metrics = (
+            self._pipeline_metrics if self.asr_experiments.second_pass else None
+        )
         self.events: queue.Queue[SessionEvent] = queue.Queue()
         self._microphone_audio_blocks = AudioBlockQueue(QUEUE_CAPACITY_SECONDS)
         self._teams_audio_blocks = AudioBlockQueue(QUEUE_CAPACITY_SECONDS)
@@ -284,6 +341,20 @@ class LiveMicrophoneSession:
         self._processing_threads: list[Thread] = []
         self._worker_thread = Thread(target=self._run, name="babel-live-session", daemon=True)
         self._translation_lock = Lock()
+
+    @property
+    def asr_experiment_metrics(self) -> dict[str, object]:
+        """Returns aggregate-only opt-in metrics; no audio or transcript is retained here."""
+
+        return {
+            "signal": self._signal_diagnostics.snapshot() if self._signal_diagnostics else None,
+            "pipeline_latency": self._pipeline_metrics.latency_snapshot()
+            if self._pipeline_metrics
+            else None,
+            "second_pass": self._second_pass_metrics.snapshot()
+            if self._second_pass_metrics
+            else None,
+        }
 
     @property
     def _language_code(self) -> str:
@@ -428,12 +499,28 @@ class LiveMicrophoneSession:
         work = _TranslationWork(FINALS_QUEUE_CAPACITY)
         post_processor = Thread(
             target=self._post_process,
-            args=(work, translator, speaker_labeler),
+            args=(work, translator, speaker_labeler, recognizer),
             name="babel-postprocess",
             daemon=True,
         )
         post_processor.start()
-        states = [_SourceState(source, self._queue_for(source)) for source in sources]
+        states = [
+            _SourceState(
+                source,
+                self._queue_for(source),
+                second_pass_audio=(
+                    UtteranceAudioBuffer(
+                        int(
+                            STREAM_SAMPLE_RATE
+                            * self.asr_experiments.max_second_pass_seconds
+                        )
+                    )
+                    if self.asr_experiments.second_pass
+                    else None
+                ),
+            )
+            for source in sources
+        ]
         current: _SourceState | None = None
         try:
             for current in states:
@@ -464,7 +551,7 @@ class LiveMicrophoneSession:
             self._stop.set()
         finally:
             self._stop.set()
-            work.close()
+            work.close(discard=True)
             for state in states:
                 state.discard_audio()
                 if state.stream is not None:
@@ -506,6 +593,8 @@ class LiveMicrophoneSession:
 
         state.failure_stage = "prepare_audio"
         mono = self._to_mono_float(block)
+        if self._signal_diagnostics is not None:
+            self._signal_diagnostics.record_downmix(source.value, mono)
         rate_key = (block.sample_rate, block.channels)
         if state.resampler is None or state.resample_rate != rate_key:
             state.resampler = soxr.ResampleStream(
@@ -529,6 +618,13 @@ class LiveMicrophoneSession:
             # The captured silence flag describes one small WASAPI packet,
             # while this chunk may combine many packets in pending_samples.
             above_asr_gate = rms >= MIN_VOICE_RMS
+            gate_skipped = not above_asr_gate and state.utterance_timestamp is None
+            if self._signal_diagnostics is not None:
+                self._signal_diagnostics.record_gate_chunk(
+                    source.value,
+                    below_gate=not above_asr_gate,
+                    skipped_by_gate=gate_skipped,
+                )
             if source is AudioSource.TEAMS:
                 if above_asr_gate:
                     if not self._teams_signal_at_asr_gate_reported.is_set():
@@ -547,7 +643,16 @@ class LiveMicrophoneSession:
             if above_asr_gate:
                 if state.utterance_timestamp is None:
                     state.utterance_timestamp = block.timestamp
+                    state.first_provisional_recorded = False
                     if state.pre_roll:
+                        pre_roll_chunks = len(state.pre_roll)
+                        pre_roll_samples = sum(int(item.size) for item in state.pre_roll)
+                        if self._signal_diagnostics is not None:
+                            self._signal_diagnostics.record_pre_roll(
+                                source.value,
+                                chunks=pre_roll_chunks,
+                                samples=pre_roll_samples,
+                            )
                         samples_for_asr = np.concatenate((*state.pre_roll, chunk))
                         state.pre_roll.clear()
                 state.speaker_audio.append(chunk.copy())
@@ -571,6 +676,8 @@ class LiveMicrophoneSession:
                 continue
 
             state.failure_stage = "recognize"
+            if state.second_pass_audio is not None:
+                state.second_pass_audio.append(samples_for_asr)
             results = state.stream.push(samples_for_asr, STREAM_SAMPLE_RATE)
             if self._stop.is_set() or self._discard.is_set():
                 return
@@ -600,6 +707,16 @@ class LiveMicrophoneSession:
                 if not result.is_final:
                     if text != state.last_hypothesis:
                         state.last_hypothesis = text
+                        if (
+                            not state.first_provisional_recorded
+                            and self._pipeline_metrics is not None
+                            and state.utterance_timestamp is not None
+                        ):
+                            self._pipeline_metrics.record_provisional_latency(
+                                (wall_time() - state.utterance_timestamp) * 1000.0,
+                                source_and_language=f"{source.value}/{self.direction.value}",
+                            )
+                            state.first_provisional_recorded = True
                         self._publish(
                             SessionEvent(
                                 "hypothesis",
@@ -616,6 +733,7 @@ class LiveMicrophoneSession:
                     if source is AudioSource.TEAMS and state.speaker_audio_samples
                     else None
                 )
+                second_pass_audio = self._take_second_pass_audio(state)
                 work.put_final(
                     _FinalSegment(
                         source=source,
@@ -623,16 +741,78 @@ class LiveMicrophoneSession:
                         utterance_id=state.utterance_id,
                         timestamp=state.utterance_timestamp or block.timestamp,
                         speaker_audio=speaker_audio,
+                        second_pass_audio=second_pass_audio,
                     ),
                     self._stop,
                 )
                 state.end_utterance()
+
+    def _take_second_pass_audio(self, state: _SourceState) -> np.ndarray | None:
+        metrics = self._second_pass_metrics
+        buffer = state.second_pass_audio
+        if metrics is None or buffer is None:
+            return None
+        if buffer.overflowed:
+            metrics.record(
+                "buffer_overflows",
+                source_and_language=f"{state.source.value}/{self.direction.value}",
+            )
+            return None
+        samples = buffer.take()
+        if samples is None:
+            metrics.record(
+                "unavailable",
+                source_and_language=f"{state.source.value}/{self.direction.value}",
+            )
+            return None
+        return samples
+
+    def _second_pass_final(
+        self,
+        recognizer: StreamingRecognizer | None,
+        streaming_text: str,
+        samples: np.ndarray,
+        source_and_language: str | None = None,
+    ) -> str:
+        metrics = self._second_pass_metrics
+        if metrics is None:
+            return streaming_text
+        recognize_f32 = getattr(recognizer, "recognize_f32", None)
+        if not callable(recognize_f32):
+            metrics.record("unavailable", source_and_language=source_and_language)
+            return streaming_text
+        started = monotonic()
+        try:
+            candidate = recognize_f32(samples, self._language_code, STREAM_SAMPLE_RATE)
+        except Exception:
+            metrics.record(
+                "error",
+                latency_ms=(monotonic() - started) * 1000.0,
+                source_and_language=source_and_language,
+            )
+            return streaming_text
+        finally:
+            del samples
+        final_text = candidate.strip() if isinstance(candidate, str) else ""
+        elapsed_ms = (monotonic() - started) * 1000.0
+        if not final_text:
+            metrics.record(
+                "empty_results",
+                latency_ms=elapsed_ms,
+                source_and_language=source_and_language,
+            )
+            return streaming_text
+        metrics.record(
+            "used", latency_ms=elapsed_ms, source_and_language=source_and_language
+        )
+        return final_text
 
     def _post_process(
         self,
         work: _TranslationWork,
         translator: CTranslate2MarianTranslator,
         speaker_labeler: SherpaSpeakerLabeler | None,
+        recognizer: StreamingRecognizer | None = None,
     ) -> None:
         """Translates off the recognition thread: confirmed text in order, then provisional text."""
         self._current_participant()  # name the remote cards before the first speech arrives
@@ -643,7 +823,31 @@ class LiveMicrophoneSession:
                     return
                 continue
             confirmed = isinstance(item, _FinalSegment)
-            text = item.text if confirmed else item[2]
+            if confirmed:
+                source_and_language = f"{item.source.value}/{self.direction.value}"
+                if item.second_pass_queue_limited and self._second_pass_metrics is not None:
+                    self._second_pass_metrics.record(
+                        "pending_queue_limits", source_and_language=source_and_language
+                    )
+                if item.second_pass_audio is not None:
+                    text = item.text
+                    try:
+                        text = self._second_pass_final(
+                            recognizer,
+                            item.text,
+                            item.second_pass_audio,
+                            source_and_language,
+                        )
+                    finally:
+                        item = replace(
+                            item,
+                            text=text,
+                            second_pass_audio=None,
+                        )
+                else:
+                    text = item.text
+            else:
+                text = item[2]
             source = item.source if confirmed else item[0]
             try:
                 with self._translation_lock:
@@ -659,6 +863,11 @@ class LiveMicrophoneSession:
             if self._stop.is_set() or self._discard.is_set():
                 return
             if isinstance(item, _FinalSegment):
+                if self._pipeline_metrics is not None:
+                    self._pipeline_metrics.record_translation_latency(
+                        (wall_time() - item.timestamp) * 1000.0,
+                        source_and_language=f"{item.source.value}/{self.direction.value}",
+                    )
                 self._publish_message(item, translation, speaker_labeler)
                 continue
             _, utterance_id, _ = item
@@ -770,7 +979,17 @@ class LiveMicrophoneSession:
     def _enqueue_audio_block(self, source: AudioSource, block: AudioBlock) -> None:
         # Dropping the oldest pending audio keeps the recognizer stream and the
         # session alive; the loss is made visible instead of silent.
+        diagnostics = self._signal_diagnostics
+        if diagnostics is not None:
+            diagnostics.record_block(
+                source.value,
+                block.pcm_s16le,
+                channels=block.channels,
+                discontinuity=block.discontinuity,
+            )
         dropped = self._queue_for(source).put(block)
+        if diagnostics is not None and dropped:
+            diagnostics.record_overrun(source.value, dropped_blocks=dropped)
         self._audio_available.set()
         if dropped and source not in self._queue_overrun_reported:
             self._queue_overrun_reported.add(source)

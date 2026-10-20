@@ -9,6 +9,7 @@ import numpy as np
 
 from babel.adapters.asr.nemo_speech_cpp import (
     MODEL_GLOB,
+    NeMoRuntimeOptions,
     NeMoStreamingRecognizer,
     _BackendConfig,
     _EndpointingConfig,
@@ -33,9 +34,14 @@ class _FakeApi:
         self.closed_streams: list[object] = []
         self.destroyed_recognizers: list[object] = []
         self.pushed: list[tuple[np.ndarray, int]] = []
+        self.recognizer_options: NeMoRuntimeOptions | None = None
+        self.offline_calls: list[tuple[np.ndarray, str, int]] = []
 
-    def create_recognizer(self, model_path: Path) -> object:
+    def create_recognizer(
+        self, model_path: Path, options: NeMoRuntimeOptions | None = None
+    ) -> object:
         self.model_path = model_path
+        self.recognizer_options = options or NeMoRuntimeOptions()
         return object()
 
     def open_stream(self, recognizer: object, language_code: str) -> object:
@@ -45,6 +51,12 @@ class _FakeApi:
     def push_and_drain(self, stream: object, samples: np.ndarray, sample_rate: int):
         self.pushed.append((samples.copy(), sample_rate))
         return [_FakeResult("hola", False), _FakeResult("hola", True)]
+
+    def recognize_f32(
+        self, recognizer: object, samples: np.ndarray, language_code: str, sample_rate: int
+    ) -> str:
+        self.offline_calls.append((samples.copy(), language_code, sample_rate))
+        return "hola offline"
 
     def close_stream(self, stream: object) -> None:
         self.closed_streams.append(stream)
@@ -71,6 +83,31 @@ class NeMoStreamingAdapterTests(unittest.TestCase):
 
             self.assertIn("asr/nemo-speech", MODEL_GLOB)
             self.assertEqual(find_model_path(root), model)
+
+    def test_experiment_matrix_is_opt_in_and_does_not_change_baseline_options(self) -> None:
+        baseline = NeMoRuntimeOptions()
+        matrix = NeMoRuntimeOptions.experiment_matrix()
+
+        self.assertEqual((baseline.rnnt_right_context, baseline.endpoint_silence_ms), (1, 300))
+        self.assertEqual(
+            [(item.rnnt_right_context, item.endpoint_silence_ms) for item in matrix],
+            [(1, 300), (1, 800), (3, 300), (3, 800), (6, 300), (6, 800)],
+        )
+        self.assertNotEqual(baseline, matrix[1])
+
+    def test_runtime_configuration_is_applied_only_when_explicit(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "runtime" / "bin").mkdir(parents=True)
+            (root / "runtime" / "bin" / "nemo_speech_asr_c.dll").write_bytes(b"stub")
+            model = root / "model.gguf"
+            model.write_bytes(b"stub")
+            api = _FakeApi()
+            options = NeMoRuntimeOptions(rnnt_right_context=6, endpoint_silence_ms=800)
+
+            NeMoStreamingRecognizer(root / "runtime", model, api=api, options=options)  # type: ignore[arg-type]
+
+            self.assertEqual(api.recognizer_options, options)
 
     def test_cpu_streaming_language_and_handles_are_explicit(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -111,6 +148,41 @@ class NeMoStreamingAdapterTests(unittest.TestCase):
             stream.close()
             with self.assertRaises(RuntimeError):
                 stream.push(np.zeros(1, dtype=np.float32))
+            recognizer.close()
+
+    def test_offline_recognize_uses_language_and_float_samples(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "runtime" / "bin").mkdir(parents=True)
+            (root / "runtime" / "bin" / "nemo_speech_asr_c.dll").write_bytes(b"stub")
+            model = root / "model.gguf"
+            model.write_bytes(b"stub")
+            api = _FakeApi()
+            recognizer = NeMoStreamingRecognizer(root / "runtime", model, api=api)  # type: ignore[arg-type]
+            samples = np.linspace(-0.1, 0.1, 1600, dtype=np.float32)
+
+            result = recognizer.recognize_f32(samples, "es-ES")
+
+            self.assertEqual(result, "hola offline")
+            self.assertEqual(len(api.offline_calls), 1)
+            actual, language, sample_rate = api.offline_calls[0]
+            np.testing.assert_array_equal(actual, samples)
+            self.assertEqual(language, "es-ES")
+            self.assertEqual(sample_rate, 16000)
+            recognizer.close()
+
+    def test_offline_recognize_rejects_unsupported_language(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "runtime" / "bin").mkdir(parents=True)
+            (root / "runtime" / "bin" / "nemo_speech_asr_c.dll").write_bytes(b"stub")
+            model = root / "model.gguf"
+            model.write_bytes(b"stub")
+            recognizer = NeMoStreamingRecognizer(root / "runtime", model, api=_FakeApi())  # type: ignore[arg-type]
+
+            with self.assertRaises(ValueError):
+                recognizer.recognize_f32(np.zeros(100, dtype=np.float32), "fr-FR")
+
             recognizer.close()
 
 

@@ -19,7 +19,10 @@ from babel.application.live_microphone import (
     AudioBlockQueue,
     LiveMicrophoneSession,
     SessionEvent,
+    _SourceState,
+    _TranslationWork,
 )
+from babel.application.asr_experiments import AsrExperimentOptions, UtteranceAudioBuffer
 from babel.application.local_models import ModelPreloader, ModelsMissingError
 from babel.domain.types import AudioSource, TranslationDirection
 
@@ -71,6 +74,33 @@ class _Recognizer:
 
     def close(self) -> None:
         self.closed = True
+
+
+class _FinalStream:
+    def __init__(self, text: str = "streaming final") -> None:
+        self.text = text
+
+    def push(self, samples: np.ndarray, sample_rate: int = 16000) -> list[_Result]:
+        return [_Result("provisional words", False), _Result(self.text, True)]
+
+    def close(self) -> None:
+        pass
+
+
+class _OfflineSecondPassRecognizer(_Recognizer):
+    def __init__(self, result: str = "offline final", failure: Exception | None = None) -> None:
+        super().__init__()
+        self.offline_result = result
+        self.offline_failure = failure
+        self.offline_calls: list[tuple[np.ndarray, str, int]] = []
+
+    def recognize_f32(
+        self, samples: np.ndarray, language_code: str, sample_rate: int = 16000
+    ) -> str:
+        self.offline_calls.append((samples.copy(), language_code, sample_rate))
+        if self.offline_failure is not None:
+            raise self.offline_failure
+        return self.offline_result
 
 
 class _Translator:
@@ -155,6 +185,113 @@ class AudioBlockQueueTests(unittest.TestCase):
             pending.get(timeout=0.01)
         Thread(target=lambda: (time.sleep(0.05), pending.put(block(1.0)))).start()
         self.assertEqual(pending.get(timeout=1).timestamp, 1.0)
+
+
+class OptionalSecondPassTests(unittest.TestCase):
+    def _process_final(
+        self,
+        *,
+        enabled: bool,
+        offline_result: str = "offline final",
+        offline_failure: Exception | None = None,
+        max_samples: int = 480_000,
+    ):
+        session = make_session(asr_experiments=AsrExperimentOptions(second_pass=enabled))
+        recognizer = _OfflineSecondPassRecognizer(offline_result, offline_failure)
+        state = _SourceState(
+            AudioSource.TEAMS,
+            session._teams_audio_blocks,
+            stream=_FinalStream(),
+            second_pass_audio=UtteranceAudioBuffer(max_samples) if enabled else None,
+        )
+        work = _TranslationWork(4)
+        session._process_block(state, block(1.0), recognizer, work)
+        return session, recognizer, work
+
+    def test_second_pass_is_opt_in_and_only_replaces_final_text(self) -> None:
+        session, recognizer, work = self._process_final(enabled=True)
+        self.assertEqual(recognizer.offline_calls, [])
+        work.close()
+        translator = _Translator()
+        session._post_process(work, translator, None, recognizer)
+
+        self.assertEqual(len(recognizer.offline_calls), 1)
+        samples, language_code, sample_rate = recognizer.offline_calls[0]
+        self.assertEqual(samples.size, ASR_CHUNK_SAMPLES)
+        self.assertEqual(language_code, "en-US")
+        self.assertEqual(sample_rate, 16000)
+        metrics = session.asr_experiment_metrics["second_pass"]
+        self.assertEqual(metrics["used"], 1)
+        teams_metrics = metrics["by_source_and_language"]["teams/en-es"]
+        self.assertEqual(teams_metrics["used"], 1)
+        self.assertGreaterEqual(teams_metrics["capture_to_translation_count"], 1)
+        events = []
+        while not session.events.empty():
+            events.append(session.events.get_nowait())
+        self.assertTrue(any(item.kind == "hypothesis" for item in events))
+        self.assertFalse(any(item.hypothesis_text == "offline final" for item in events))
+        self.assertTrue(any(item.kind == "message" and item.message.original_text == "offline final" for item in events))
+        self.assertEqual(translator.calls[0][0], "offline final")
+
+    def test_second_pass_error_keeps_streaming_final(self) -> None:
+        session, recognizer, work = self._process_final(
+            enabled=True, offline_failure=RuntimeError("synthetic failure")
+        )
+        work.close()
+        session._post_process(work, _Translator(), None, recognizer)
+
+        self.assertEqual(len(recognizer.offline_calls), 1)
+        self.assertEqual(session.asr_experiment_metrics["second_pass"]["fallbacks"], 1)
+        self.assertTrue(
+            any(
+                item.kind == "message" and item.message.original_text == "streaming final"
+                for item in list(session.events.queue)
+            )
+        )
+
+    def test_second_pass_empty_result_keeps_streaming_final(self) -> None:
+        session, recognizer, work = self._process_final(enabled=True, offline_result=" ")
+        work.close()
+        session._post_process(work, _Translator(), None, recognizer)
+
+        self.assertEqual(session.asr_experiment_metrics["second_pass"]["empty_results"], 1)
+        self.assertTrue(
+            any(
+                item.kind == "message" and item.message.original_text == "streaming final"
+                for item in list(session.events.queue)
+            )
+        )
+
+    def test_second_pass_buffer_overflow_keeps_streaming_final_without_call(self) -> None:
+        session, recognizer, work = self._process_final(enabled=True, max_samples=100)
+        work.close()
+        session._post_process(work, _Translator(), None, recognizer)
+
+        self.assertEqual(recognizer.offline_calls, [])
+        self.assertEqual(session.asr_experiment_metrics["second_pass"]["buffer_overflows"], 1)
+
+    def test_default_session_does_not_run_offline_recognition(self) -> None:
+        session, recognizer, work = self._process_final(enabled=False)
+        work.close()
+        session._post_process(work, _Translator(), None, recognizer)
+
+        self.assertEqual(recognizer.offline_calls, [])
+        self.assertIsNone(session.asr_experiment_metrics["second_pass"])
+
+    def test_signal_diagnostics_opt_in_records_only_aggregate_pipeline_latency(self) -> None:
+        session = make_session(asr_experiments=AsrExperimentOptions(diagnose_signal=True))
+        state = _SourceState(AudioSource.TEAMS, session._teams_audio_blocks, stream=_FinalStream())
+        work = _TranslationWork(4)
+        session._process_block(state, block(1.0), _OfflineSecondPassRecognizer("unused"), work)
+        work.close()
+        session._post_process(work, _Translator(), None)
+
+        metrics = session.asr_experiment_metrics["pipeline_latency"]
+        teams_metrics = metrics["by_source_and_language"]["teams/en-es"]
+        self.assertEqual(metrics["capture_to_provisional_count"], 1)
+        self.assertEqual(teams_metrics["capture_to_translation_count"], 1)
+        self.assertNotIn("text", metrics)
+        self.assertIsNone(session.asr_experiment_metrics["second_pass"])
 
 
 class SessionQueueOverrunTests(unittest.TestCase):
