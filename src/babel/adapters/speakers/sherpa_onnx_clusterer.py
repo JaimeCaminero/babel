@@ -54,24 +54,33 @@ class SpeakerEmbeddingClusters:
         return label
 
 
+def load_speaker_extractor(model_path: Path):
+    from sherpa_onnx import SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig
+
+    return SpeakerEmbeddingExtractor(
+        SpeakerEmbeddingExtractorConfig(
+            model=str(model_path),
+            num_threads=1,
+            debug=False,
+            provider="cpu",
+        )
+    )
+
+
 class SherpaSpeakerLabeler:
     """Extracts a local voice embedding and maps it to a session-only label.
 
     The embedding model does not identify a Teams account or prove a person's
-    identity. The initial thresholds are an unvalidated prototype.
+    identity. The initial thresholds are an unvalidated prototype. The extractor
+    can be shared between sessions; the clusters cannot.
     """
 
-    def __init__(self, model_path: Path) -> None:
-        from sherpa_onnx import SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig
-
-        self._extractor = SpeakerEmbeddingExtractor(
-            SpeakerEmbeddingExtractorConfig(
-                model=str(model_path),
-                num_threads=1,
-                debug=False,
-                provider="cpu",
-            )
-        )
+    def __init__(self, model_path: Path | None = None, *, extractor=None) -> None:
+        if extractor is None:
+            if model_path is None:
+                raise ValueError("A speaker model path or a loaded extractor is required")
+            extractor = load_speaker_extractor(model_path)
+        self._extractor = extractor
         self._clusters = SpeakerEmbeddingClusters()
 
     def label(self, audio: np.ndarray, sample_rate: int = 16000) -> str:

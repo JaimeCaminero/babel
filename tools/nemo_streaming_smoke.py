@@ -27,6 +27,10 @@ from babel.adapters.asr.nemo_speech_cpp import (  # noqa: E402
 from babel.adapters.audio.windows.wasapi_microphone import AudioBlock, InputDevice  # noqa: E402
 from babel.adapters.speakers.sherpa_onnx_clusterer import SherpaSpeakerLabeler  # noqa: E402
 from babel.adapters.translation.ctranslate2_marian import CTranslate2MarianTranslator  # noqa: E402
+from babel.adapters.windows_performance import (  # noqa: E402
+    configure_inference_threads,
+    disable_power_throttling,
+)
 from babel.application.live_microphone import LiveMicrophoneSession  # noqa: E402
 from babel.domain.types import AudioSource, TranslationDirection  # noqa: E402
 
@@ -129,6 +133,8 @@ def run_smoke(*, paced: bool = False) -> None:
     if not speaker_model.is_file():
         raise FileNotFoundError("Falta el modelo local CAM++; ejecuta babel.prepare_models --speakers")
 
+    configure_inference_threads()
+    disable_power_throttling()
     recognizer = NeMoStreamingRecognizer(runtime_home, model_path)
     translator = CTranslate2MarianTranslator(models_dir / "mt")
     try:
@@ -141,15 +147,12 @@ def run_smoke(*, paced: bool = False) -> None:
             )
             speaker_labeler = SherpaSpeakerLabeler(speaker_model)
             voice = synthesize_in_memory(language_prefix, phrase)
+            # Same topology as the app: one ASR thread serves both sources in turn.
             workers = [
                 Thread(
-                    target=session._consume_source,
-                    args=(source, recognizer, translator, labeler),
+                    target=session._run_pipeline,
+                    args=(recognizer, translator, speaker_labeler),
                     daemon=True,
-                )
-                for source, labeler in (
-                    (AudioSource.TEAMS, speaker_labeler),
-                    (AudioSource.LOCAL_MICROPHONE, None),
                 )
             ]
             for worker in workers:

@@ -12,8 +12,13 @@ MODEL_ID = "nvidia/nemotron-3.5-asr-streaming-0.6b"
 MODEL_GLOB = "asr/nemo-speech/nvidia/nemotron-3.5-asr-streaming-0.6b/**/*.gguf"
 STREAM_CHUNK_SECONDS = 0.16
 STREAM_SAMPLE_RATE = 16000
+# Encoder look-ahead frames: 1 gives a 160 ms step, the lowest latency measured on
+# 2026-10-20. 0 (80 ms) cost more CPU than 1 and lost Spanish punctuation; 3 (320 ms)
+# halves CPU but adds 160 ms, needed only if two voices overlap for long on battery.
 RNNT_RIGHT_CONTEXT = 1
-ENDPOINT_SILENCE_MS = 800
+# Silence that closes a sentence. 300 ms delivered the final translation ~0.5 s sooner
+# than 800 ms; hesitations of 250 ms or more then split one sentence into several messages.
+ENDPOINT_SILENCE_MS = 300
 
 
 class AsrRuntimeError(RuntimeError):

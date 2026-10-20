@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 from babel.adapters.audio.windows.wasapi_microphone import AudioBlock, InputDevice
-from babel.application.live_microphone import LiveMicrophoneSession, SessionEvent
+from babel.application.live_microphone import AudioBlockQueue, LiveMicrophoneSession, SessionEvent
 from babel.domain.types import AudioSource, TranslationDirection
 
 
@@ -332,7 +332,7 @@ class LiveSessionAudioRoutingTests(unittest.TestCase):
             session._stop.set()
             worker.join(timeout=1)
 
-    def test_partial_hypotheses_update_and_only_final_text_is_translated(self) -> None:
+    def test_partial_hypotheses_update_and_only_final_text_becomes_a_message(self) -> None:
         session = make_session()
         recognizer = _Recognizer()
         translator = _Translator()
@@ -361,7 +361,8 @@ class LiveSessionAudioRoutingTests(unittest.TestCase):
         hypotheses = [event.hypothesis_text for event in events if event.kind == "hypothesis"]
         messages = [event.message for event in events if event.kind == "message"]
         self.assertEqual(hypotheses, ["hello", "hello there"])
-        self.assertEqual(translator.calls, [("hello there", TranslationDirection.ENGLISH_TO_SPANISH)])
+        # Provisional text may also be translated for the card, but only the final text is a message.
+        self.assertIn(("hello there", TranslationDirection.ENGLISH_TO_SPANISH), translator.calls)
         self.assertEqual(len(messages), 1)
         message = messages[0]
         assert message is not None
@@ -447,16 +448,16 @@ class LiveSessionAudioRoutingTests(unittest.TestCase):
         self.assertEqual(message.author_label, "Jaime")
         self.assertEqual(translator.calls[0][1], TranslationDirection.SPANISH_TO_ENGLISH)
 
-    def test_queue_overrun_marks_recent_block_as_discontinuous(self) -> None:
+    def test_queue_overrun_drops_oldest_audio_without_marking_a_discontinuity(self) -> None:
         session = make_session()
-        session._teams_audio_blocks = __import__("queue").Queue(maxsize=2)
+        session._teams_audio_blocks = AudioBlockQueue(capacity_seconds=0.32)
         session._on_teams_audio_block(audio_block(1.0))
         session._on_teams_audio_block(audio_block(2.0))
         session._on_teams_audio_block(audio_block(3.0))
 
         queued = session._teams_audio_blocks.get_nowait()
-        self.assertEqual(queued.timestamp, 3.0)
-        self.assertTrue(queued.discontinuity)
+        self.assertEqual(queued.timestamp, 2.0)
+        self.assertFalse(queued.discontinuity)
         event = session.events.get_nowait()
         self.assertEqual(event.kind, "audio_queue_overrun")
         self.assertTrue(session.events.empty())

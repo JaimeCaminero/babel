@@ -11,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QLabel
 
+from babel.adapters.audio.windows.output_loopback import OutputDevice
 from babel.adapters.audio.windows.wasapi_microphone import InputDevice
 from babel.application.live_microphone import SessionEvent
 from babel.domain.types import AudioSource, TranscriptMessage, TranslationDirection
@@ -38,6 +39,135 @@ class MainWindowStatusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
+        cls._outputs = patch(
+            "babel.ui.main_window.list_wasapi_outputs",
+            return_value=[
+                OutputDevice(20, "Altavoces de prueba"),
+                OutputDevice(21, "Auriculares de prueba", is_default=True),
+            ],
+        )
+        cls._outputs.start()
+        cls._local_name = patch("babel.ui.main_window.local_display_name", return_value=None)
+        cls._local_name.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._outputs.stop()
+        cls._local_name.stop()
+
+    def test_default_output_is_preselected_and_passed_to_the_session(self) -> None:
+        window = self._window_with_microphone()
+        self.assertEqual(window._output_combo.currentData(), 21)
+        self._select_required_options(window)
+        window._user_name_input.setText("Jaime")
+        with patch("babel.ui.main_window.LiveMicrophoneSession", _FakeSession):
+            window._start_session()
+            session = window._session
+            assert isinstance(session, _FakeSession)
+            self.assertEqual(session.kwargs["output_device"].name, "Auriculares de prueba")
+            self.assertFalse(window._output_combo.isEnabled())
+            self.assertFalse(window._refresh_button.isEnabled())
+            self.assertFalse(window._device_combo.isEnabled())
+            self.assertEqual(window._device_combo.currentData(), 3)
+            window._stop_session()
+            session.events.put(SessionEvent("stopped"))
+            window._poll_events()
+            self.assertTrue(window._output_combo.isEnabled())
+            self.assertTrue(window._refresh_button.isEnabled())
+        self.assertIn("no solo Teams", window._teams_detail.text())
+        window.close()
+
+    def test_refresh_lists_devices_that_appear_during_a_call_and_keeps_the_selection(self) -> None:
+        window = self._window_with_microphone()
+        window._output_combo.setCurrentIndex(window._output_combo.findData(20))
+        hands_free = OutputDevice(30, "Auriculares (Hands-Free)")
+        with patch(
+            "babel.ui.main_window.list_wasapi_outputs",
+            return_value=[OutputDevice(20, "Altavoces de prueba"), hands_free],
+        ), patch(
+            "babel.ui.main_window.list_wasapi_microphones",
+            return_value=[InputDevice(3, "Test mic", 1, 16000)],
+        ):
+            window._refresh_devices()
+
+        names = [window._output_combo.itemText(i) for i in range(window._output_combo.count())]
+        self.assertIn("Auriculares (Hands-Free)", names)
+        self.assertEqual(window._output_combo.currentData(), 20)
+        self.assertEqual(window._device_combo.findData(3) >= 0, True)
+        window.close()
+
+    def test_local_name_is_prefilled_from_windows_and_restored_after_stopping(self) -> None:
+        with patch("babel.ui.main_window.local_display_name", return_value="Usuario de Prueba"):
+            window = self._window_with_microphone()
+            self.assertEqual(window._user_name_input.text(), "Usuario de Prueba")
+            self._select_required_options(window)
+            with patch("babel.ui.main_window.LiveMicrophoneSession", _FakeSession):
+                window._start_session()
+                session = window._session
+                assert isinstance(session, _FakeSession)
+                self.assertEqual(session.kwargs["local_user_name"], "Usuario de Prueba")
+                self.assertTrue(callable(session.kwargs["remote_participant_name"]))
+                window._stop_session()
+                session.events.put(SessionEvent("stopped"))
+                window._poll_events()
+            self.assertEqual(window._user_name_input.text(), "Usuario de Prueba")
+        window.close()
+
+    def test_call_participant_names_the_remote_provisional_card_and_status(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        session.events.put(SessionEvent("remote_participant", participant_name="Lucía Martín Ruiz"))
+        session.events.put(
+            SessionEvent("hypothesis", source=AudioSource.TEAMS, hypothesis_text="hola", utterance_id=1)
+        )
+        window._poll_events()
+
+        self.assertIn("Lucía Martín Ruiz", window._teams_status.text())
+        card = window._hypothesis_cards[AudioSource.TEAMS]
+        self.assertIn("Lucía Martín Ruiz", card._header.text())
+        message = TranscriptMessage(
+            source=AudioSource.TEAMS,
+            original_text="hola",
+            translated_text="hello",
+            participant_name="Lucía Martín Ruiz",
+        )
+        session.events.put(SessionEvent("message", message=message, source=AudioSource.TEAMS, utterance_id=1))
+        window._poll_events()
+        self.assertIn("título de la ventana de Teams", window._teams_status.text())
+        session.events.put(SessionEvent("stopped"))
+        window._poll_events()
+        self.assertIsNone(window._remote_participant)
+        window.close()
+
+    def test_name_arriving_after_the_remote_card_updates_its_header(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        session.events.put(
+            SessionEvent("hypothesis", source=AudioSource.TEAMS, hypothesis_text="hola", utterance_id=1)
+        )
+        session.events.put(SessionEvent("remote_participant", participant_name="Lucía Martín Ruiz"))
+        window._poll_events()
+
+        header = window._hypothesis_cards[AudioSource.TEAMS]._header.text()
+        self.assertIn("Lucía Martín Ruiz", header)
+        self.assertNotIn("Audio de Teams", header)
+        window._session = None
+        window.close()
+
+    def test_start_requires_an_output_device(self) -> None:
+        window = self._window_with_microphone()
+        self._select_required_options(window)
+        window._user_name_input.setText("Jaime")
+        window._output_combo.setCurrentIndex(window._output_combo.findData(None))
+        with patch("babel.ui.main_window.LiveMicrophoneSession") as session_factory:
+            window._start_session()
+        session_factory.assert_not_called()
+        self.assertIn("salida", window._state_label.text())
+        window.close()
 
     def test_late_microphone_started_event_does_not_erase_teams_gate_state(self) -> None:
         with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
@@ -296,6 +426,139 @@ class MainWindowStatusTests(unittest.TestCase):
         self.assertEqual(window._chat_layout.count(), 2)
         self.assertEqual(window._message_count.text(), "1 mensajes")
         window.close()
+
+    def test_confirming_an_emission_keeps_the_provisional_card_of_the_next_one(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        window._active_local_user_name = "Jaime"
+        source = AudioSource.LOCAL_MICROPHONE
+        session.events.put(SessionEvent("hypothesis", source=source, hypothesis_text="hello", utterance_id=1))
+        session.events.put(SessionEvent("hypothesis", source=source, hypothesis_text="next", utterance_id=2))
+        message = TranscriptMessage(
+            source=source, original_text="hello there", translated_text="hola", local_user_name="Jaime"
+        )
+        session.events.put(SessionEvent("message", message=message, source=source, utterance_id=1))
+        window._poll_events()
+
+        card = window._hypothesis_cards.get(source)
+        self.assertIsNotNone(card)
+        assert card is not None
+        self.assertEqual(card._text.text(), "next")
+        self.assertEqual(window._message_count.text(), "1 mensajes")
+
+        session.events.put(SessionEvent("message", message=message, source=source, utterance_id=2))
+        window._poll_events()
+        self.assertNotIn(source, window._hypothesis_cards)
+        window._session = None
+        window.close()
+
+    def test_backlog_warning_names_the_source_and_is_withdrawn_when_it_catches_up(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        session.events.put(SessionEvent("audio_backlog", source=AudioSource.LOCAL_MICROPHONE))
+        window._poll_events()
+        self.assertIn("micrófono va con retraso", window._state_label.text())
+
+        session.events.put(SessionEvent("audio_backlog_cleared", source=AudioSource.LOCAL_MICROPHONE))
+        window._poll_events()
+        self.assertIn("al día", window._state_label.text())
+        window._session = None
+        window.close()
+
+    def test_backlog_warning_is_not_hidden_by_live_text_or_the_other_source_catching_up(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        window._active_local_user_name = "Jaime"
+        session.events.put(SessionEvent("audio_backlog", source=AudioSource.TEAMS))
+        session.events.put(SessionEvent("audio_backlog", source=AudioSource.LOCAL_MICROPHONE))
+        session.events.put(
+            SessionEvent("hypothesis", source=AudioSource.TEAMS, hypothesis_text="hi", utterance_id=1)
+        )
+        session.events.put(SessionEvent("audio_backlog_cleared", source=AudioSource.LOCAL_MICROPHONE))
+        window._poll_events()
+
+        self.assertIn("Teams va con retraso", window._state_label.text())
+        window._session = None
+        window.close()
+
+    def test_provisional_translation_fills_only_the_card_of_its_emission(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        source = AudioSource.TEAMS
+        session.events.put(SessionEvent("hypothesis", source=source, hypothesis_text="hello", utterance_id=1))
+        session.events.put(
+            SessionEvent("hypothesis_translation", source=source, translated_text="hola", utterance_id=1)
+        )
+        window._poll_events()
+        card = window._hypothesis_cards[source]
+        self.assertEqual(card._note.text(), "hola")
+        self.assertIn("provisional", card._header.text())
+
+        session.events.put(SessionEvent("hypothesis", source=source, hypothesis_text="next", utterance_id=2))
+        session.events.put(
+            SessionEvent("hypothesis_translation", source=source, translated_text="viejo", utterance_id=1)
+        )
+        window._poll_events()
+        self.assertIn("todavía no traducida", card._note.text())
+        window._session = None
+        window.close()
+
+    def test_confirmed_message_stays_above_the_provisional_card_of_the_next_emission(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        window._active_local_user_name = "Jaime"
+        source = AudioSource.LOCAL_MICROPHONE
+        window._upsert_hypothesis(source, "next sentence", 2)
+        window._add_message(
+            TranscriptMessage(source=source, original_text="first", translated_text="primera", local_user_name="Jaime")
+        )
+
+        names = [
+            window._chat_layout.itemAt(index).widget().objectName()
+            for index in range(window._chat_layout.count() - 1)
+        ]
+        self.assertEqual(names, ["messageCard", "hypothesisCard"])
+        window.close()
+
+    def test_model_load_failure_without_source_is_not_attributed_to_the_microphone(self) -> None:
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"))
+        session = _FakeSession()
+        window._session = session  # type: ignore[assignment]
+        session.events.put(SessionEvent("asr_error"))
+        session.events.put(SessionEvent("stopped"))
+        window._poll_events()
+
+        text = window._state_label.text()
+        self.assertNotIn("micrófono", text)
+        self.assertIn("modelos locales", text)
+        window.close()
+
+    def test_model_preparation_state_is_shown_before_a_session_starts(self) -> None:
+        class _Preloader:
+            status = "loading"
+
+            def close(self) -> None:
+                self.closed = True
+
+        preloader = _Preloader()
+        with patch("babel.ui.main_window.list_wasapi_microphones", return_value=[]):
+            window = MainWindow(Path(".models"), model_preloader=preloader)  # type: ignore[arg-type]
+        window._poll_events()
+        self.assertIn("Preparando", window._state_label.text())
+        preloader.status = "ready"
+        window._poll_events()
+        self.assertIn("listos", window._state_label.text())
+        window.close()
+        self.assertTrue(preloader.closed)
 
     def test_message_card_displays_source_separately_from_speaker_label(self) -> None:
         local_message = TranscriptMessage(

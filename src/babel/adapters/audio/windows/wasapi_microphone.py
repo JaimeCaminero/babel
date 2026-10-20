@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from threading import Event
+from threading import Event, RLock
 from time import time
 from typing import Callable
+
+
+# PortAudio initialization, termination and stream open/close are not thread-safe;
+# starting the microphone and output captures at once crashed the process.
+PORTAUDIO_LOCK = RLock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +35,11 @@ def list_wasapi_microphones() -> list[InputDevice]:
     except ImportError as exc:
         raise RuntimeError("Falta PyAudioWPatch. Instala las dependencias del proyecto.") from exc
 
+    with PORTAUDIO_LOCK:
+        return _list_microphones(pyaudio)
+
+
+def _list_microphones(pyaudio) -> list[InputDevice]:
     audio = pyaudio.PyAudio()
     try:
         wasapi = audio.get_host_api_info_by_type(pyaudio.paWASAPI)
@@ -82,19 +92,21 @@ class WasapiMicrophoneCapture:
             on_error()
             return
 
-        audio = pyaudio.PyAudio()
+        with PORTAUDIO_LOCK:
+            audio = pyaudio.PyAudio()
         stream = None
         try:
-            stream = audio.open(
-                format=pyaudio.paInt16,
-                channels=self.device.channels,
-                rate=self.device.sample_rate,
-                input=True,
-                output=False,
-                input_device_index=self.device.index,
-                frames_per_buffer=1024,
-                start=True,
-            )
+            with PORTAUDIO_LOCK:
+                stream = audio.open(
+                    format=pyaudio.paInt16,
+                    channels=self.device.channels,
+                    rate=self.device.sample_rate,
+                    input=True,
+                    output=False,
+                    input_device_index=self.device.index,
+                    frames_per_buffer=1024,
+                    start=True,
+                )
             on_started()
             while not self.stop_event.is_set():
                 data = bytes(stream.read(1024, exception_on_overflow=False))
@@ -109,10 +121,11 @@ class WasapiMicrophoneCapture:
             on_error()
             self.stop_event.set()
         finally:
-            if stream is not None:
-                try:
-                    stream.stop_stream()
-                except Exception:
-                    pass
-                stream.close()
-            audio.terminate()
+            with PORTAUDIO_LOCK:
+                if stream is not None:
+                    try:
+                        stream.stop_stream()
+                    except Exception:
+                        pass
+                    stream.close()
+                audio.terminate()

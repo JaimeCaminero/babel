@@ -14,6 +14,8 @@ from collections.abc import Callable
 from ctypes import wintypes
 from threading import Event
 
+import numpy as np
+
 from babel.adapters.audio.windows.wasapi_microphone import AudioBlock
 
 
@@ -423,22 +425,20 @@ def capture_packets(
                 packet_count += 1
                 try:
                     count = int(frames.value) * 2
+                    byte_count = count * ctypes.sizeof(ctypes.c_int16)
                     silent_packet = bool(buffer_flags.value & AUDCLNT_BUFFERFLAGS_SILENT) or not data.value
                     loud = 0
-                    if not silent_packet:
-                        samples = ctypes.cast(data, ctypes.POINTER(ctypes.c_int16))
-                        for index in range(count):
-                            if abs(samples[index]) >= threshold:
-                                loud += 1
+                    if silent_packet:
+                        pcm = bytes(byte_count)
+                    else:
+                        pcm = ctypes.string_at(data, byte_count)
+                        # Vectorized so the capture thread holds the GIL as briefly as possible.
+                        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.int32)
+                        loud = int(np.count_nonzero(np.abs(samples) >= threshold))
                         if loud:
                             signal_packet_count += 1
                             samples_above_threshold += loud
                     if on_audio_block is not None:
-                        pcm = (
-                            bytes(count * ctypes.sizeof(ctypes.c_int16))
-                            if silent_packet
-                            else ctypes.string_at(data, count * ctypes.sizeof(ctypes.c_int16))
-                        )
                         on_audio_block(
                             AudioBlock(
                                 time.time(),
