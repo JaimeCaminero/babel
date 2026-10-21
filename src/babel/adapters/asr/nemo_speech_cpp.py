@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -19,6 +20,28 @@ RNNT_RIGHT_CONTEXT = 1
 # Silence that closes a sentence. 300 ms delivered the final translation ~0.5 s sooner
 # than 800 ms; hesitations of 250 ms or more then split one sentence into several messages.
 ENDPOINT_SILENCE_MS = 300
+
+
+@dataclass(frozen=True, slots=True)
+class NeMoRuntimeOptions:
+    """Opt-in startup settings; the defaults remain the presentation baseline."""
+
+    rnnt_right_context: int = RNNT_RIGHT_CONTEXT
+    endpoint_silence_ms: int = ENDPOINT_SILENCE_MS
+
+    def __post_init__(self) -> None:
+        if self.rnnt_right_context not in {1, 3, 6}:
+            raise ValueError("El contexto RNNT de experimento debe ser 1, 3 o 6")
+        if self.endpoint_silence_ms not in {300, 800}:
+            raise ValueError("El endpointing de experimento debe ser 300 o 800 ms")
+
+    @classmethod
+    def experiment_matrix(cls) -> tuple[NeMoRuntimeOptions, ...]:
+        return tuple(
+            cls(rnnt_right_context=context, endpoint_silence_ms=endpoint)
+            for context in (1, 3, 6)
+            for endpoint in (300, 800)
+        )
 
 
 class AsrRuntimeError(RuntimeError):
@@ -41,6 +64,15 @@ class StreamingRecognizer(Protocol):
     def open_stream(self, language_code: str) -> StreamingStream: ...
 
     def close(self) -> None: ...
+
+
+class OfflineRecognizer(Protocol):
+    def recognize_f32(
+        self,
+        samples: np.ndarray,
+        language_code: str,
+        sample_rate: int = STREAM_SAMPLE_RATE,
+    ) -> str: ...
 
 
 class _BackendConfig(ctypes.Structure):
@@ -157,6 +189,17 @@ class _CAbi:
 
     def _declare_signatures(self) -> None:
         dll = self._dll
+        self._recognize_f32 = getattr(dll, "nemo_speech_asr_recognize_f32", None)
+        if self._recognize_f32 is not None:
+            self._recognize_f32.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_RecognitionOptions),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            self._recognize_f32.restype = ctypes.c_int
         dll.nemo_speech_asr_create.argtypes = [
             ctypes.POINTER(_RecognizerConfig),
             ctypes.POINTER(ctypes.c_void_p),
@@ -204,7 +247,10 @@ class _CAbi:
         detail = raw.decode("utf-8", errors="replace") if raw else ""
         raise AsrRuntimeError(detail or f"NeMo-Speech ASR error {status}")
 
-    def create_recognizer(self, model_path: Path) -> ctypes.c_void_p:
+    def create_recognizer(
+        self, model_path: Path, options: NeMoRuntimeOptions | None = None
+    ) -> ctypes.c_void_p:
+        runtime_options = options or NeMoRuntimeOptions()
         encoded_path = str(model_path.resolve()).encode("utf-8")
         backend = _BackendConfig(ctypes.sizeof(_BackendConfig), -1)
         model = _ModelConfig(ctypes.sizeof(_ModelConfig), encoded_path, None)
@@ -213,10 +259,10 @@ class _CAbi:
             STREAM_CHUNK_SECONDS,
             0.0,
             0.0,
-            RNNT_RIGHT_CONTEXT,
+            runtime_options.rnnt_right_context,
         )
         endpointing = _EndpointingConfig(
-            ctypes.sizeof(_EndpointingConfig), True, False, ENDPOINT_SILENCE_MS
+            ctypes.sizeof(_EndpointingConfig), True, False, runtime_options.endpoint_silence_ms
         )
         config = _RecognizerConfig(
             ctypes.sizeof(_RecognizerConfig),
@@ -235,6 +281,48 @@ class _CAbi:
         if not handle.value:
             raise AsrRuntimeError("NeMo-Speech no creó el reconocedor")
         return handle
+
+    @property
+    def supports_offline_recognition(self) -> bool:
+        return self._recognize_f32 is not None
+
+    def recognize_f32(
+        self,
+        recognizer: ctypes.c_void_p,
+        samples: np.ndarray,
+        language_code: str,
+        sample_rate: int,
+    ) -> str:
+        if self._recognize_f32 is None:
+            raise AsrRuntimeError("El C ABI local no expone reconocimiento offline")
+        if not samples.size:
+            return ""
+        if sample_rate < 8000 or sample_rate > 96000:
+            raise ValueError("La frecuencia de audio debe estar entre 8 y 96 kHz")
+        contiguous = np.ascontiguousarray(samples, dtype=np.float32)
+        pointer = contiguous.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        options = self._dll.nemo_speech_asr_recognition_options_default()
+        options.language_code = language_code.encode("ascii")
+        options.interim_results = False
+        options.enable_automatic_punctuation = True
+        result_handle = ctypes.c_void_p()
+        self._check(
+            self._recognize_f32(
+                recognizer,
+                ctypes.byref(options),
+                pointer,
+                contiguous.size,
+                sample_rate,
+                ctypes.byref(result_handle),
+            )
+        )
+        if not result_handle.value:
+            return ""
+        try:
+            raw_text = self._dll.nemo_speech_asr_result_transcript(result_handle, 0)
+            return raw_text.decode("utf-8", errors="replace").strip() if raw_text else ""
+        finally:
+            self._dll.nemo_speech_asr_result_destroy(result_handle)
 
     def open_stream(self, recognizer: ctypes.c_void_p, language_code: str) -> ctypes.c_void_p:
         options = self._dll.nemo_speech_asr_recognition_options_default()
@@ -291,14 +379,21 @@ class _CAbi:
 class NeMoStreamingRecognizer:
     """In-process NeMo-Speech.cpp ASR, explicitly configured for CPU."""
 
-    def __init__(self, runtime_home: Path, model_path: Path, api: _CAbi | None = None) -> None:
+    def __init__(
+        self,
+        runtime_home: Path,
+        model_path: Path,
+        api: _CAbi | None = None,
+        options: NeMoRuntimeOptions | None = None,
+    ) -> None:
         dll_path = runtime_home / "bin" / "nemo_speech_asr_c.dll"
         if not dll_path.is_file():
             raise AsrRuntimeError("Falta nemo_speech_asr_c.dll")
         if not model_path.is_file():
             raise AsrRuntimeError("Falta el modelo local de ASR NeMo")
         self._api = api or _CAbi(dll_path)
-        self._handle = self._api.create_recognizer(model_path)
+        self.options = options or NeMoRuntimeOptions()
+        self._handle = self._api.create_recognizer(model_path, self.options)
         self._closed = False
 
     def open_stream(self, language_code: str) -> NeMoStreamingStream:
@@ -307,6 +402,26 @@ class NeMoStreamingRecognizer:
         if language_code not in {"en-US", "en-GB", "es-ES", "es-US"}:
             raise ValueError("El modelo ASR no declara el idioma seleccionado")
         return NeMoStreamingStream(self._api, self._api.open_stream(self._handle, language_code))
+
+    @property
+    def supports_offline_recognition(self) -> bool:
+        return bool(getattr(self._api, "supports_offline_recognition", True))
+
+    def recognize_f32(
+        self,
+        samples: np.ndarray,
+        language_code: str,
+        sample_rate: int = STREAM_SAMPLE_RATE,
+    ) -> str:
+        if self._closed:
+            raise AsrRuntimeError("El reconocedor ya está cerrado")
+        if language_code not in {"en-US", "en-GB", "es-ES", "es-US"}:
+            raise ValueError("El modelo ASR no declara el idioma seleccionado")
+        if sample_rate < 8000 or sample_rate > 96000:
+            raise ValueError("La frecuencia de audio debe estar entre 8 y 96 kHz")
+        if samples.size == 0:
+            return ""
+        return self._api.recognize_f32(self._handle, samples, language_code, sample_rate)
 
     def close(self) -> None:
         if not self._closed:

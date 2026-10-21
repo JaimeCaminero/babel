@@ -3,7 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 import queue
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -31,34 +32,118 @@ from babel.application.local_models import ModelPreloader
 from babel.domain.types import AudioSource, TranscriptMessage, TranslationDirection
 
 
-_SPEAKER_CARD_COLORS = ("#edf5f8", "#f1eafa", "#eaf4e6", "#fff1df", "#f9e9eb", "#e8edfa")
+_SPEAKER_CARD_COLORS_LIGHT = ("#f1effa", "#edf3fa", "#edf5f0", "#faf2e9", "#f8eef0", "#eef1fa")
+_SPEAKER_CARD_COLORS_DARK = ("#302d42", "#293444", "#29372f", "#3b3227", "#3a2c32", "#293347")
 _UNTRANSLATED_NOTE = "Transcripción provisional; todavía no traducida"
 # Session events are drained on this period; it bounds the extra delay before text appears.
 _EVENT_POLL_MS = 20
+
+
+class ModernComboBox(QComboBox):
+    """Qt combo box with a small chevron that matches Babel's active theme."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._dark_mode = False
+
+    def set_dark_mode(self, dark_mode: bool) -> None:
+        self._dark_mode = dark_mode
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().paintEvent(event)
+        color = (
+            "#c6c0f5" if self._dark_mode else "#6d5bd0"
+        ) if self.underMouse() or self.hasFocus() else (
+            "#aaa7bb" if self._dark_mode else "#858195"
+        )
+        if not self.isEnabled():
+            color = "#9492a0" if self._dark_mode else "#777584"
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(
+            QPen(
+                QColor(color),
+                1.8,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        center_x = self.width() - 17
+        center_y = self.height() // 2
+        painter.drawLine(center_x - 4, center_y - 2, center_x, center_y + 2)
+        painter.drawLine(center_x, center_y + 2, center_x + 4, center_y - 2)
 
 
 class MessageCard(QFrame):
     def __init__(self, message: TranscriptMessage, background_color: str) -> None:
         super().__init__()
         self.timestamp = message.timestamp
+        self.speaker_label = message.author_label
         self.setObjectName("messageCard")
-        self.setStyleSheet(
-            f"QFrame#messageCard {{ background: {background_color}; "
-            "border: 1px solid #d4e7ed; border-radius: 10px; }"
-        )
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(6)
         source = "Micrófono" if message.source is AudioSource.LOCAL_MICROPHONE else "Teams"
         header = QLabel(f"{message.author_label} · {source} · {message.timestamp.strftime('%H:%M:%S')}")
         header.setObjectName("messageSource")
+        initials = "".join(part[0] for part in message.author_label.split()[:2]).upper()
+        self._speaker_avatar = QLabel(initials or "?")
+        self._speaker_avatar.setObjectName("speakerAvatar")
+        self._speaker_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._speaker_avatar.setFixedSize(34, 34)
+        header_row = QHBoxLayout()
+        header_row.setSpacing(10)
+        header_row.addWidget(self._speaker_avatar)
+        header_row.addWidget(header, 1)
+        original_caption = QLabel("Texto transcrito")
+        original_caption.setObjectName("messageCaption")
         original = QLabel(message.original_text)
         original.setWordWrap(True)
         original.setObjectName("messageOriginal")
+
+        translation_panel = QFrame()
+        translation_panel.setObjectName("translationPanel")
+        translation_layout = QVBoxLayout(translation_panel)
+        translation_layout.setContentsMargins(10, 8, 10, 8)
+        translation_layout.setSpacing(3)
+        translation_caption = QLabel("Traducción")
+        translation_caption.setObjectName("messageCaption")
         translated = QLabel(message.translated_text)
         translated.setWordWrap(True)
         translated.setObjectName("messageTranslation")
-        layout.addWidget(header)
+        layout.addLayout(header_row)
+        layout.addWidget(original_caption)
         layout.addWidget(original)
-        layout.addWidget(translated)
+        translation_layout.addWidget(translation_caption)
+        translation_layout.addWidget(translated)
+        layout.addWidget(translation_panel)
+        self.set_theme(background_color, dark_mode=False)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().resizeEvent(event)
+        self._sync_content_height()
+
+    def _sync_content_height(self) -> None:
+        if self.width() > 0 and self.hasHeightForWidth():
+            content_height = self.heightForWidth(self.width())
+            if content_height > 0 and self.minimumHeight() != content_height:
+                self.setMinimumHeight(content_height)
+
+    def set_theme(self, background_color: str, dark_mode: bool) -> None:
+        border = "#4a485c" if dark_mode else "#e4e2ec"
+        self.setStyleSheet(
+            f"QFrame#messageCard {{ background: {background_color}; "
+            f"border: 1px solid {border}; border-radius: 9px; }}"
+        )
+        avatar_background = "#817bd0" if dark_mode else "#7065bd"
+        self._speaker_avatar.setStyleSheet(
+            "QLabel#speakerAvatar { "
+            f"background: {avatar_background}; color: white; "
+            "border: none; border-radius: 17px; font-weight: 700; }"
+        )
 
 
 class HypothesisCard(QFrame):
@@ -69,18 +154,21 @@ class HypothesisCard(QFrame):
         text: str,
         background_color: str,
         utterance_id: int | None = None,
+        color_key: str | None = None,
     ) -> None:
         super().__init__()
         self.utterance_id = utterance_id
+        self.color_key = color_key or author
         self.setObjectName("hypothesisCard")
-        self.setStyleSheet(
-            f"QFrame#hypothesisCard {{ background: {background_color}; "
-            "border: 1px dashed #91a8b6; border-radius: 10px; }"
-        )
+        self.set_theme(background_color, dark_mode=False)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(6)
         self._origin = "Micrófono" if source is AudioSource.LOCAL_MICROPHONE else "Teams"
         self._header = QLabel(f"{author} · {self._origin} · provisional")
         self._header.setObjectName("messageSource")
+        self._caption = QLabel("Texto en curso")
+        self._caption.setObjectName("messageCaption")
         self._text = QLabel(text)
         self._text.setWordWrap(True)
         self._text.setObjectName("messageOriginal")
@@ -88,18 +176,106 @@ class HypothesisCard(QFrame):
         self._note.setWordWrap(True)
         self._note.setObjectName("messageTranslation")
         layout.addWidget(self._header)
+        layout.addWidget(self._caption)
         layout.addWidget(self._text)
         layout.addWidget(self._note)
 
     def set_text(self, text: str) -> None:
         self._text.setText(text)
+        self.updateGeometry()
+        self._sync_content_height()
 
     def set_author(self, author: str) -> None:
         self._header.setText(f"{author} · {self._origin} · provisional")
+        self.updateGeometry()
+        self._sync_content_height()
 
     def set_translation(self, translation: str | None) -> None:
         # The header already marks the whole card as provisional.
         self._note.setText(translation or _UNTRANSLATED_NOTE)
+        self.updateGeometry()
+        self._sync_content_height()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().resizeEvent(event)
+        self._sync_content_height()
+
+    def _sync_content_height(self) -> None:
+        if self.width() > 0 and self.hasHeightForWidth():
+            content_height = self.heightForWidth(self.width())
+            if content_height > 0 and self.minimumHeight() != content_height:
+                self.setMinimumHeight(content_height)
+
+    def set_theme(self, background_color: str, dark_mode: bool) -> None:
+        border = "#817ca9" if dark_mode else "#aaa7c7"
+        self.setStyleSheet(
+            f"QFrame#hypothesisCard {{ background: {background_color}; "
+            f"border: 1px dashed {border}; border-radius: 9px; }}"
+        )
+
+
+class ConversationCanvas(QWidget):
+    """Message canvas with a centered first-run state outside the message layout."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._empty_state = QFrame(self)
+        self._empty_state.setObjectName("emptyState")
+        self._empty_state.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        empty_layout = QVBoxLayout(self._empty_state)
+        self._empty_layout = empty_layout
+        empty_layout.setContentsMargins(18, 16, 18, 16)
+        empty_layout.setSpacing(6)
+
+        self._empty_eyebrow = QLabel("SESIÓN TEMPORAL")
+        self._empty_eyebrow.setObjectName("emptyEyebrow")
+        self._empty_icon = QLabel("↔")
+        self._empty_icon.setObjectName("emptyIcon")
+        self._empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_icon.setFixedSize(50, 50)
+        self._empty_title = QLabel("Tu conversación aparecerá aquí")
+        self._empty_title.setObjectName("emptyTitle")
+        self._empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_title.setWordWrap(True)
+        self._empty_detail = QLabel("Inicia la sesión y verás juntos el texto original y su traducción.")
+        self._empty_detail.setObjectName("emptyDetail")
+        self._empty_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_detail.setWordWrap(True)
+        empty_layout.addWidget(self._empty_icon, 0, Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(self._empty_eyebrow, 0, Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(self._empty_title)
+        empty_layout.addWidget(self._empty_detail)
+
+    def set_has_content(self, has_content: bool) -> None:
+        self._empty_state.setVisible(has_content is False)
+        self._position_empty_state()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().resizeEvent(event)
+        self._position_empty_state()
+
+    def _position_empty_state(self) -> None:
+        width = min(470, max(260, self.width() - 48))
+        available_height = max(1, self.height())
+        compact = available_height < 200
+        very_compact = available_height < 100
+        self._empty_eyebrow.setVisible(not compact)
+        self._empty_detail.setVisible(not compact)
+        self._empty_icon.setVisible(not very_compact)
+        self._empty_layout.setContentsMargins(
+            12 if compact else 18,
+            8 if compact else 16,
+            12 if compact else 18,
+            8 if compact else 16,
+        )
+        self._empty_layout.setSpacing(4 if compact else 6)
+        height = min(190, max(1, available_height - 16))
+        self._empty_state.setGeometry(
+            max(0, (self.width() - width) // 2),
+            max(0, (available_height - height) // 2),
+            width,
+            height,
+        )
 
 
 class MainWindow(QMainWindow):
@@ -116,13 +292,15 @@ class MainWindow(QMainWindow):
         self._degraded_sources: set[AudioSource] = set()
         self._behind_sources: set[AudioSource] = set()
         self._speaker_colors: dict[str, str] = {}
+        self._dark_mode = False
         self._hypothesis_cards: dict[AudioSource, HypothesisCard] = {}
         self._confirmed_message_count = 0
         self._active_local_user_name = ""
         self._terminal_message: str | None = None
+        self._pending_scroll_to_latest = False
         self.setWindowTitle("Babel")
-        self.resize(940, 720)
-        self.setMinimumSize(780, 600)
+        self.resize(1120, 780)
+        self.setMinimumSize(900, 640)
         self._build_ui()
         self._load_devices()
         self._prefill_local_name()
@@ -133,26 +311,116 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self) -> None:
         root = QWidget()
+        root.setObjectName("windowBackdrop")
         self.setCentralWidget(root)
-        page = QVBoxLayout(root)
-        page.setContentsMargins(28, 24, 28, 24)
-        page.setSpacing(16)
+        outer_layout = QHBoxLayout(root)
+        outer_layout.setContentsMargins(12, 12, 12, 12)
+        outer_layout.setSpacing(0)
 
-        title = QLabel("Babel")
+        shell = QFrame()
+        shell.setObjectName("appShell")
+        shell_layout = QHBoxLayout(shell)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(168)
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(14, 20, 14, 16)
+        sidebar_layout.setSpacing(12)
+
+        sidebar_brand = QHBoxLayout()
+        sidebar_brand.setSpacing(9)
+        sidebar_logo = QLabel("B")
+        sidebar_logo.setObjectName("sidebarLogo")
+        sidebar_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sidebar_logo.setFixedSize(34, 34)
+        sidebar_name = QLabel("Babel")
+        sidebar_name.setObjectName("sidebarBrand")
+        sidebar_brand.addWidget(sidebar_logo)
+        sidebar_brand.addWidget(sidebar_name)
+        sidebar_brand.addStretch(1)
+        sidebar_layout.addLayout(sidebar_brand)
+
+        sidebar_section = QLabel("ESPACIO DE TRABAJO")
+        sidebar_section.setObjectName("sidebarSection")
+        sidebar_layout.addSpacing(18)
+        sidebar_layout.addWidget(sidebar_section)
+        live_item = QFrame()
+        live_item.setObjectName("sidebarActiveItem")
+        live_item_layout = QHBoxLayout(live_item)
+        live_item_layout.setContentsMargins(10, 9, 10, 9)
+        live_item_layout.setSpacing(9)
+        live_icon = QLabel("●")
+        live_icon.setObjectName("sidebarLiveIcon")
+        live_name = QLabel("En directo")
+        live_name.setObjectName("sidebarActiveText")
+        live_item_layout.addWidget(live_icon)
+        live_item_layout.addWidget(live_name)
+        live_item_layout.addStretch(1)
+        sidebar_layout.addWidget(live_item)
+        sidebar_layout.addStretch(1)
+
+        privacy_card = QFrame()
+        privacy_card.setObjectName("sidebarPrivacyCard")
+        privacy_layout = QVBoxLayout(privacy_card)
+        privacy_layout.setContentsMargins(11, 11, 11, 11)
+        privacy_layout.setSpacing(5)
+        privacy_title = QLabel("LOCAL Y TEMPORAL")
+        privacy_title.setObjectName("sidebarPrivacyTitle")
+        privacy_detail = QLabel("Audio y mensajes se descartan al detener la sesión.")
+        privacy_detail.setObjectName("sidebarPrivacyDetail")
+        privacy_detail.setWordWrap(True)
+        privacy_layout.addWidget(privacy_title)
+        privacy_layout.addWidget(privacy_detail)
+        sidebar_layout.addWidget(privacy_card)
+
+        content = QWidget()
+        content.setObjectName("page")
+        page = QVBoxLayout(content)
+        page.setContentsMargins(22, 14, 22, 14)
+        page.setSpacing(10)
+        shell_layout.addWidget(sidebar)
+        shell_layout.addWidget(content, 1)
+        outer_layout.addWidget(shell)
+
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        brand_copy = QVBoxLayout()
+        brand_copy.setSpacing(0)
+        title = QLabel("En directo")
         title.setObjectName("title")
-        subtitle = QLabel("Transcripción y traducción local en directo")
+        subtitle = QLabel("Traducción local para tu llamada de Teams")
         subtitle.setObjectName("subtitle")
-        page.addWidget(title)
-        page.addWidget(subtitle)
+        brand_copy.addWidget(title)
+        brand_copy.addWidget(subtitle)
+        brand_row.addLayout(brand_copy)
+        brand_row.addStretch(1)
+        self._theme_button = QPushButton("Oscuro")
+        self._theme_button.setObjectName("themeButton")
+        self._theme_button.setCheckable(True)
+        self._theme_button.setFixedHeight(36)
+        self._theme_button.setToolTip("Cambiar al modo oscuro")
+        self._theme_button.setAccessibleName("Alternar modo claro u oscuro")
+        self._theme_button.toggled.connect(self._apply_theme)
+        brand_row.addWidget(self._theme_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        local_badge = QLabel("●  PROCESAMIENTO LOCAL")
+        local_badge.setObjectName("localBadge")
+        brand_row.addWidget(local_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        page.addLayout(brand_row)
 
         warning = QFrame()
         warning.setObjectName("blockedCard")
         warning_layout = QVBoxLayout(warning)
+        warning_layout.setContentsMargins(12, 8, 12, 8)
+        warning_layout.setSpacing(4)
         self._teams_status = QLabel("Teams: etiquetas acústicas experimentales")
         self._teams_status.setObjectName("blockedTitle")
         self._teams_detail = QLabel(
-            "En una llamada 1 a 1, Babel toma el nombre de la otra persona del título de la ventana de llamada de Teams. En reuniones de grupo usa etiquetas acústicas experimentales («Participante N» o «Voz sin clasificar»), que no son identidades reales. El micrófono usa el nombre de tu cuenta de Windows, editable. Babel capta todo lo que suena en la salida elegida, no solo Teams: evita reproducir otros sonidos durante la llamada."
+            "En llamadas 1 a 1 intenta usar el título de Teams; en grupos muestra etiquetas acústicas. Captura toda la salida elegida, incluidas otras aplicaciones."
         )
+        self._teams_detail.setObjectName("teamsDetail")
         self._teams_detail.setWordWrap(True)
         warning_layout.addWidget(self._teams_status)
         warning_layout.addWidget(self._teams_detail)
@@ -161,50 +429,103 @@ class MainWindow(QMainWindow):
         controls = QFrame()
         controls.setObjectName("controlsCard")
         controls_layout = QVBoxLayout(controls)
-        controls_layout.setSpacing(10)
-        first_row = QHBoxLayout()
-        self._device_combo = QComboBox()
-        self._device_combo.setMinimumWidth(250)
+        controls_layout.setContentsMargins(12, 10, 12, 10)
+        controls_layout.setSpacing(8)
+
+        controls_header = QHBoxLayout()
+        controls_title = QLabel("Preparar sesión")
+        controls_title.setObjectName("cardTitle")
+        controls_hint = QLabel("Elige los dispositivos y el sentido de traducción")
+        controls_hint.setObjectName("muted")
+        self._refresh_button = QPushButton("Actualizar dispositivos")
+        self._refresh_button.setObjectName("quietButton")
+        self._refresh_button.setToolTip("Volver a buscar las salidas y los micrófonos disponibles")
+        # Bluetooth headsets may expose their Hands-Free endpoint only during a call.
+        self._refresh_button.clicked.connect(self._refresh_devices)
+        controls_header.addWidget(controls_title)
+        controls_header.addSpacing(8)
+        controls_header.addWidget(controls_hint)
+        controls_header.addStretch(1)
+        controls_header.addWidget(self._refresh_button)
+        controls_layout.addLayout(controls_header)
+
+        sources_row = QHBoxLayout()
+        sources_row.setSpacing(12)
+
+        output_card = QFrame()
+        output_card.setObjectName("sourceCard")
+        output_group = QVBoxLayout(output_card)
+        output_group.setContentsMargins(10, 8, 10, 8)
+        output_group.setSpacing(4)
+        output_label = QLabel("SALIDA DE AUDIO")
+        output_label.setObjectName("fieldLabel")
+        self._output_combo = ModernComboBox()
+        self._output_combo.setMinimumWidth(160)
+        self._output_combo.addItem("Selecciona la salida de audio…", None)
+        self._output_combo.currentTextChanged.connect(self._output_combo.setToolTip)
+        self._output_combo.setAccessibleName("Salida de audio a capturar; incluye todas las aplicaciones")
+        output_note = QLabel("Capta todo lo que suena en esa salida, no solo Teams.")
+        output_note.setObjectName("fieldNote")
+        output_note.setWordWrap(True)
+        output_group.addWidget(output_label)
+        output_group.addWidget(self._output_combo)
+        output_group.addWidget(output_note)
+
+        microphone_card = QFrame()
+        microphone_card.setObjectName("sourceCard")
+        microphone_group = QVBoxLayout(microphone_card)
+        microphone_group.setContentsMargins(10, 8, 10, 8)
+        microphone_group.setSpacing(4)
+        microphone_label = QLabel("MICRÓFONO LOCAL")
+        microphone_label.setObjectName("fieldLabel")
+        self._device_combo = ModernComboBox()
+        self._device_combo.setMinimumWidth(160)
         self._device_combo.addItem("Selecciona micrófono WASAPI…", None)
+        self._device_combo.currentTextChanged.connect(self._device_combo.setToolTip)
         self._user_name_input = QLineEdit()
         self._user_name_input.setPlaceholderText("Tu nombre (solo esta sesión)")
         self._user_name_input.setAccessibleName("Tu nombre para identificar el micrófono local")
-        first_row.addWidget(self._device_combo, 1)
-        first_row.addWidget(self._user_name_input, 1)
-        controls_layout.addLayout(first_row)
+        microphone_group.addWidget(microphone_label)
+        microphone_group.addWidget(self._device_combo)
+        microphone_group.addWidget(self._user_name_input)
 
-        output_row = QHBoxLayout()
-        self._output_combo = QComboBox()
-        self._output_combo.addItem("Selecciona la salida de audio a capturar…", None)
-        self._output_combo.setAccessibleName("Salida de audio a capturar; incluye todas las aplicaciones")
-        output_note = QLabel("Capta todo lo que suena en esa salida, no solo Teams")
-        output_note.setObjectName("muted")
-        # Bluetooth headsets expose a Hands-Free endpoint only while a call uses them.
-        self._refresh_button = QPushButton("Actualizar dispositivos")
-        self._refresh_button.clicked.connect(self._refresh_devices)
-        output_row.addWidget(self._output_combo, 1)
-        output_row.addWidget(output_note, 1)
-        output_row.addWidget(self._refresh_button)
-        controls_layout.addLayout(output_row)
-
-        second_row = QHBoxLayout()
-        self._direction_combo = QComboBox()
+        translation_card = QFrame()
+        translation_card.setObjectName("sourceCard")
+        translation_group = QVBoxLayout(translation_card)
+        translation_group.setContentsMargins(10, 8, 10, 8)
+        translation_group.setSpacing(4)
+        direction_label = QLabel("IDIOMA Y DIRECCIÓN")
+        direction_label.setObjectName("fieldLabel")
+        self._direction_combo = ModernComboBox()
         self._direction_combo.addItem("Selecciona dirección…", None)
+        self._direction_combo.currentTextChanged.connect(self._direction_combo.setToolTip)
         for direction in TranslationDirection:
             self._direction_combo.addItem(direction.display_name, direction.value)
         self._engine_label = QLabel("ASR streaming NeMo · CPU local")
-        self._engine_label.setObjectName("muted")
-        second_row.addWidget(self._direction_combo, 1)
-        second_row.addWidget(self._engine_label, 1)
-        controls_layout.addLayout(second_row)
+        self._engine_label.setObjectName("engineLabel")
+        self._engine_label.setWordWrap(True)
+        translation_group.addWidget(direction_label)
+        translation_group.addWidget(self._direction_combo)
+        translation_group.addWidget(self._engine_label)
+
+        sources_row.addWidget(output_card, 1)
+        sources_row.addWidget(microphone_card, 1)
+        sources_row.addWidget(translation_card, 1)
+        controls_layout.addLayout(sources_row)
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(8)
         self._start_button = QPushButton("Iniciar sesión en directo")
         self._start_button.setObjectName("primaryButton")
+        self._start_button.setMinimumHeight(40)
         self._stop_button = QPushButton("Detener y descartar")
+        self._stop_button.setObjectName("secondaryButton")
+        self._stop_button.setMinimumHeight(40)
         self._stop_button.setEnabled(False)
         self._state_label = QLabel("Inactivo")
         self._state_label.setObjectName("stateLabel")
+        self._state_label.setWordWrap(True)
+        self._state_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         buttons.addWidget(self._start_button)
         buttons.addWidget(self._stop_button)
         buttons.addStretch(1)
@@ -212,65 +533,225 @@ class MainWindow(QMainWindow):
         controls_layout.addLayout(buttons)
 
         audio_levels = QHBoxLayout()
+        audio_levels.setSpacing(8)
         self._teams_audio_level = QLabel("Teams: sin chunk")
         self._teams_audio_level.setObjectName("teamsAudioLevel")
         self._microphone_audio_level = QLabel("Micrófono: sin chunk")
         self._microphone_audio_level.setObjectName("microphoneAudioLevel")
         for indicator in (self._teams_audio_level, self._microphone_audio_level):
-            indicator.setStyleSheet("color: #526778; font-size: 9pt;")
+            indicator.setMinimumHeight(30)
             indicator.setToolTip(
                 "RMS del último bloque y decisión de envío al ASR. El nivel no detecta voz."
             )
             audio_levels.addWidget(indicator, 1)
         controls_layout.addLayout(audio_levels)
-        page.addWidget(controls)
 
+        page.addWidget(controls)
         self._start_button.clicked.connect(self._start_session)
         self._stop_button.clicked.connect(self._stop_session)
 
-        section_header = QHBoxLayout()
-        section_title = QLabel("Sesión en directo")
-        section_title.setObjectName("sectionTitle")
+        conversation_header = QHBoxLayout()
+        conversation_title = QLabel("Conversación en directo")
+        conversation_title.setObjectName("sectionTitle")
+        conversation_hint = QLabel("Texto original y traducción, ordenados por llegada")
+        conversation_hint.setObjectName("muted")
         self._message_count = QLabel("0 mensajes")
-        self._message_count.setObjectName("muted")
-        section_header.addWidget(section_title)
-        section_header.addStretch(1)
-        section_header.addWidget(self._message_count)
-        page.addLayout(section_header)
+        self._message_count.setObjectName("countBadge")
+        conversation_header.addWidget(conversation_title)
+        conversation_header.addSpacing(8)
+        conversation_header.addWidget(conversation_hint)
+        conversation_header.addStretch(1)
+        conversation_header.addWidget(self._message_count)
+        page.addLayout(conversation_header)
 
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setObjectName("chatScroll")
-        self._chat = QWidget()
+        self._scroll.verticalScrollBar().rangeChanged.connect(
+            self._on_chat_scroll_range_changed
+        )
+        self._chat = ConversationCanvas()
+        self._chat.setObjectName("chatCanvas")
         self._chat_layout = QVBoxLayout(self._chat)
-        self._chat_layout.setContentsMargins(12, 12, 12, 12)
+        self._chat_layout.setContentsMargins(14, 14, 14, 14)
         self._chat_layout.setSpacing(10)
         self._chat_layout.addStretch(1)
+        self._chat.set_has_content(False)
         self._scroll.setWidget(self._chat)
         page.addWidget(self._scroll, 1)
 
-        self.setStyleSheet(
-            "QMainWindow, QWidget { background: #f4f7fa; color: #182430; font-family: 'Segoe UI'; font-size: 10pt; }"
-            "#title { font-size: 25pt; font-weight: 700; color: #16324f; }"
-            "#subtitle, #muted { color: #66798a; }"
-            "#sectionTitle { font-size: 15pt; font-weight: 650; }"
-            "#blockedCard { background: #fff5e8; border: 1px solid #f1c98d; border-radius: 12px; }"
-            "#blockedTitle { font-weight: 700; color: #8b4b00; }"
-            "#controlsCard { background: white; border: 1px solid #dfe7ee; border-radius: 12px; }"
-            "QComboBox { background: white; border: 1px solid #bac8d5; border-radius: 7px; padding: 8px; }"
-            "QLineEdit { background: white; border: 1px solid #bac8d5; border-radius: 7px; padding: 8px; }"
-            "QPushButton { border: 1px solid #bac8d5; border-radius: 7px; padding: 9px 14px; background: white; }"
-            "QPushButton:disabled { color: #91a0ad; background: #eef2f5; }"
-            "#primaryButton { background: #155e75; color: white; border: none; font-weight: 650; }"
-            "#primaryButton:disabled { background: #aec0c7; color: white; }"
-            "#stateLabel { color: #155e75; font-weight: 650; }"
-            "#chatScroll { border: 1px solid #dfe7ee; border-radius: 12px; background: white; }"
-            "#messageCard { background: #edf5f8; border: 1px solid #d4e7ed; border-radius: 10px; }"
-            "#hypothesisCard { background: #f4f7fa; border: 1px dashed #91a8b6; border-radius: 10px; }"
-            "#messageSource { color: #155e75; font-size: 9pt; font-weight: 700; }"
-            "#messageOriginal { font-size: 11pt; }"
-            "#messageTranslation { color: #526778; }"
+        self._light_stylesheet = (
+            "QMainWindow, QWidget { color: #242331; font-family: 'Segoe UI'; font-size: 10pt; }"
+            "#windowBackdrop { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #eeecf8, stop:1 #f8f7fb); }"
+            "#appShell { background: white; border: 1px solid #e5e2ef; border-radius: 18px; }"
+            "#sidebar { background: #fbfaff; border-right: 1px solid #efedf5; border-top-left-radius: 18px; border-bottom-left-radius: 18px; }"
+            "#sidebarLogo { background: #6d5bd0; color: white; border-radius: 10px; font-size: 17pt; font-weight: 750; }"
+            "#sidebarBrand { color: #29273a; font-size: 15pt; font-weight: 750; }"
+            "#sidebarSection { color: #777486; font-size: 7pt; font-weight: 750; letter-spacing: 0.8px; }"
+            "#sidebarActiveItem { background: #eeeafd; border-radius: 8px; }"
+            "#sidebarLiveIcon { color: #6d5bd0; font-size: 9pt; }"
+            "#sidebarActiveText { color: #5f4bc7; font-weight: 700; }"
+            "#sidebarPrivacyCard { background: #f3f1fb; border: 1px solid #eae7f5; border-radius: 9px; }"
+            "#sidebarPrivacyTitle { color: #6255aa; font-size: 7pt; font-weight: 750; letter-spacing: 0.6px; }"
+            "#sidebarPrivacyDetail { color: #666374; font-size: 8pt; }"
+            "#page { background: white; }"
+            "#title { font-size: 21pt; font-weight: 750; color: #252338; }"
+            "#subtitle, #muted { color: #737382; }"
+            "#localBadge { color: #5e4cba; background: #f0edff; border-radius: 10px; padding: 7px 10px; font-size: 8pt; font-weight: 750; }"
+            "#sectionTitle { font-size: 15pt; font-weight: 650; color: #28273a; }"
+            "#blockedCard { background: #fff9ee; border: 1px solid #f0dfc2; border-radius: 10px; }"
+            "#blockedTitle { font-weight: 700; color: #855214; }"
+            "#teamsDetail { color: #554b3b; }"
+            "#controlsCard { background: white; border: 1px solid #e8e6ef; border-radius: 12px; }"
+            "#cardTitle { font-size: 11pt; font-weight: 700; color: #302f42; }"
+            "#sourceCard { background: #fcfbfe; border: 1px solid #eeecf4; border-radius: 9px; }"
+            "#fieldLabel { color: #656474; font-size: 8pt; font-weight: 700; letter-spacing: 0.5px; }"
+            "#fieldNote { color: #8b5a17; font-size: 8pt; }"
+            "#engineLabel { color: #777684; font-size: 9pt; padding-top: 2px; }"
+            "QComboBox { min-height: 34px; color: #343347; background: white; border: 1px solid #d8d6e1; border-radius: 8px; padding: 4px 36px 4px 11px; selection-color: #343347; selection-background-color: #efecff; }"
+            "QComboBox:hover { border-color: #aaa4ca; }"
+            "QComboBox:focus { border: 1px solid #6d5bd0; }"
+            "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 32px; border: none; border-top-right-radius: 7px; border-bottom-right-radius: 7px; }"
+            "QComboBox::down-arrow { image: none; width: 0px; height: 0px; }"
+            "QComboBox:disabled { color: #777584; background: #f7f6f9; border-color: #e4e1ea; }"
+            "QComboBox QAbstractItemView { color: #343347; background: white; border: 1px solid #e7e4ef; border-radius: 8px; padding: 4px; outline: 0; selection-color: #343347; selection-background-color: #efecff; }"
+            "QComboBox QAbstractItemView::item { min-height: 30px; padding: 6px 9px; border-radius: 5px; }"
+            "QComboBox QAbstractItemView::item:selected { color: #343347; background: #efecff; }"
+            "QComboBox QAbstractItemView::item:hover { color: #343347; background: #f7f5ff; }"
+            "QLineEdit { min-height: 34px; color: #343347; background: white; border: 1px solid #d8d6e1; border-radius: 8px; padding: 4px 11px; selection-color: white; selection-background-color: #6d5bd0; }"
+            "QLineEdit:hover { border-color: #aaa4ca; }"
+            "QLineEdit:focus { border: 1px solid #6d5bd0; }"
+            "QPushButton { border: 1px solid #d0cfda; border-radius: 7px; padding: 8px 13px; background: white; color: #343347; }"
+            "QPushButton:hover { background: #f4f3f9; border-color: #a9a8bc; }"
+            "QPushButton:disabled { color: #9998a5; background: #f1f0f4; border-color: #e4e3e9; }"
+            "#quietButton { color: #55548a; border-color: transparent; background: transparent; }"
+            "#quietButton:hover { background: #f0eff7; }"
+            "#primaryButton { background: #6d5bd0; color: white; border: 1px solid #6d5bd0; font-weight: 700; }"
+            "#primaryButton:hover { background: #5b49bf; border-color: #5b49bf; }"
+            "#primaryButton:disabled { background: #b9b9ce; color: white; border-color: #b9b9ce; }"
+            "#secondaryButton { color: #4f4d75; }"
+            "#themeButton { color: #5e4cba; background: #f6f4ff; border: 1px solid #e8e4fb; border-radius: 9px; padding: 6px 12px; font-weight: 650; }"
+            "#themeButton:hover { background: #efecff; }"
+            "#stateLabel { color: #4f507d; background: #efeff7; border-radius: 8px; padding: 7px 10px; font-size: 9pt; font-weight: 650; }"
+            "#teamsAudioLevel, #microphoneAudioLevel { color: #676675; background: #f7f6fa; border: 1px solid #ebeaf0; border-radius: 6px; padding: 6px 9px; font-size: 8pt; }"
+            "#chatScroll { border: 1px solid #e7e5ed; border-radius: 12px; background: white; }"
+            "#chatCanvas { background: white; }"
+            "#countBadge { color: #62617a; background: #eeedf4; border-radius: 9px; padding: 5px 9px; font-size: 9pt; }"
+            "#emptyState { background: #fcfbff; border: 1px solid #eeebf7; border-radius: 12px; }"
+            "#emptyIcon { color: white; background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #8b79ed, stop:1 #624ec7); border-radius: 15px; font-size: 21pt; font-weight: 600; }"
+            "#emptyEyebrow { color: #77768a; font-size: 8pt; font-weight: 700; letter-spacing: 0.7px; }"
+            "#emptyTitle { color: #37364c; font-size: 13pt; font-weight: 700; }"
+            "#emptyDetail { color: #777684; }"
+            "#messageCaption { color: #777684; font-size: 8pt; font-weight: 600; }"
+            "#messageSource { color: #55548a; font-size: 9pt; font-weight: 700; }"
+            "#messageOriginal { color: #292838; font-size: 10.5pt; }"
+            "#translationPanel { background: rgba(255, 255, 255, 150); border: none; border-radius: 6px; }"
+            "#messageTranslation { color: #45445a; font-size: 10pt; }"
+            "#hypothesisCard #messageTranslation { color: #7a7988; font-size: 9pt; }"
+            "QScrollBar:vertical { width: 10px; background: transparent; margin: 3px; }"
+            "QScrollBar::handle:vertical { background: #d8d5e2; border-radius: 5px; min-height: 28px; }"
+            "QScrollBar::handle:vertical:hover { background: #b7b3c5; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; border: none; }"
         )
+        self._dark_theme_overrides = (
+            "QMainWindow, QWidget { color: #eeedf5; }"
+            "#windowBackdrop { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #171620, stop:1 #211e2c); }"
+            "#appShell { background: #201f29; border-color: #393744; }"
+            "#sidebar { background: #1d1c25; border-right-color: #35333e; }"
+            "#sidebarLogo { background: #8071df; color: white; }"
+            "#sidebarBrand { color: #f0eef7; }"
+            "#sidebarSection { color: #898697; }"
+            "#sidebarActiveItem { background: #343047; }"
+            "#sidebarLiveIcon, #sidebarActiveText { color: #c9c0ff; }"
+            "#sidebarPrivacyCard { background: #292735; border-color: #3c394a; }"
+            "#sidebarPrivacyTitle { color: #c2b8ff; }"
+            "#sidebarPrivacyDetail { color: #aaa7b6; }"
+            "#page { background: #191821; }"
+            "#title { color: #f3f1fb; }"
+            "#subtitle, #muted { color: #aaa8b8; }"
+            "#localBadge { color: #c8c4f4; background: #302e42; }"
+            "#sectionTitle { color: #eeedf5; }"
+            "#blockedCard { background: #30291f; border-color: #665234; }"
+            "#blockedTitle { color: #f0c77d; }"
+            "#teamsDetail { color: #e3d7c4; }"
+            "#controlsCard { background: #23222d; border-color: #393744; }"
+            "#cardTitle { color: #eeedf5; }"
+            "#sourceCard { background: #282732; border-color: #3b3946; }"
+            "#fieldLabel { color: #b7b5c3; }"
+            "#fieldNote { color: #e6bd79; }"
+            "#engineLabel { color: #aaa8b7; }"
+            "QComboBox { color: #eeedf5; background: #2c2b37; border-color: #494754; selection-color: #f4f2ff; selection-background-color: #45405e; }"
+            "QComboBox:hover { border-color: #79768f; }"
+            "QComboBox:focus { border: 1px solid #918edb; }"
+            "QComboBox::drop-down { border: none; }"
+            "QComboBox:disabled { color: #b7b4c2; background: #292833; border-color: #3b3946; }"
+            "QComboBox QAbstractItemView { color: #eeedf5; background: #2c2b37; selection-color: #f4f2ff; selection-background-color: #45405e; border: 1px solid #494754; }"
+            "QComboBox QAbstractItemView::item:selected { color: #f4f2ff; background: #45405e; }"
+            "QComboBox QAbstractItemView::item:hover { color: #f4f2ff; background: #383549; }"
+            "QComboBox QAbstractItemView::item:selected:hover { color: #f4f2ff; background: #45405e; }"
+            "QLineEdit { color: #eeedf5; background: #2c2b37; border-color: #494754; selection-color: #f4f2ff; selection-background-color: #4c496c; }"
+            "QLineEdit:hover { border-color: #79768f; }"
+            "QLineEdit:focus { border: 1px solid #918edb; }"
+            "QPushButton { color: #e8e6f1; background: #2c2b37; border-color: #494754; }"
+            "QPushButton:hover { background: #383744; border-color: #686579; }"
+            "QPushButton:disabled { color: #858391; background: #292833; border-color: #3b3946; }"
+            "#quietButton { color: #c7c3f1; background: transparent; border-color: transparent; }"
+            "#quietButton:hover { background: #302e40; }"
+            "#primaryButton { color: white; background: #7774c8; border-color: #7774c8; }"
+            "#primaryButton:hover { background: #8986d7; border-color: #8986d7; }"
+            "#primaryButton:disabled { color: #cac8d9; background: #4c4a64; border-color: #4c4a64; }"
+            "#secondaryButton { color: #dedbf4; }"
+            "#themeButton { color: #eceafa; background: #302e40; border-color: #48465c; }"
+            "#themeButton:hover { background: #3b394e; }"
+            "#stateLabel { color: #d1cef4; background: #302e43; }"
+            "#teamsAudioLevel, #microphoneAudioLevel { color: #c0becb; background: #292833; border-color: #3c3a47; }"
+            "#chatScroll { background: #201f29; border-color: #393744; }"
+            "#chatCanvas { background: #201f29; }"
+            "#countBadge { color: #cbc8df; background: #302f3b; }"
+            "#emptyState { background: #25242f; border-color: #3a3947; }"
+            "#emptyIcon { color: white; background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #8172dc, stop:1 #5b4ab5); }"
+            "#emptyEyebrow { color: #a7a4bb; }"
+            "#emptyTitle { color: #e8e6f1; }"
+            "#emptyDetail { color: #aaa8b7; }"
+            "#messageCaption { color: #aaa8b7; }"
+            "#messageSource { color: #d1cef4; }"
+            "#messageOriginal { color: #f0eef7; }"
+            "#translationPanel { background: rgba(22, 21, 29, 115); }"
+            "#messageTranslation { color: #dfddeb; }"
+            "#hypothesisCard #messageTranslation { color: #b8b6c5; }"
+            "QScrollBar:vertical { width: 10px; background: transparent; margin: 3px; }"
+            "QScrollBar::handle:vertical { background: #494754; border-radius: 5px; min-height: 28px; }"
+            "QScrollBar::handle:vertical:hover { background: #666377; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        )
+        self.setStyleSheet(self._light_stylesheet)
+
+    def _apply_theme(self, dark_mode: bool) -> None:
+        self._dark_mode = dark_mode
+        self._theme_button.setText("Claro" if dark_mode else "Oscuro")
+        next_mode = "claro" if dark_mode else "oscuro"
+        self._theme_button.setToolTip(f"Cambiar al modo {next_mode}")
+        self._theme_button.setAccessibleName(f"Cambiar al modo {next_mode}")
+        self.setStyleSheet(
+            self._light_stylesheet
+            + (self._dark_theme_overrides if dark_mode else "")
+        )
+        for combo in (self._output_combo, self._device_combo, self._direction_combo):
+            combo.set_dark_mode(dark_mode)
+
+        palette = _SPEAKER_CARD_COLORS_DARK if dark_mode else _SPEAKER_CARD_COLORS_LIGHT
+        self._speaker_colors = {
+            speaker: palette[index % len(palette)]
+            for index, speaker in enumerate(self._speaker_colors)
+        }
+        for index in range(self._chat_layout.count() - 1):
+            widget = self._chat_layout.itemAt(index).widget()
+            if isinstance(widget, MessageCard):
+                color = self._speaker_colors.get(widget.speaker_label, palette[0])
+                widget.set_theme(color, dark_mode)
+            elif isinstance(widget, HypothesisCard):
+                color = self._speaker_colors.get(widget.color_key, palette[0])
+                widget.set_theme(color, dark_mode)
 
     def _prefill_local_name(self) -> None:
         # The Windows account name labels the microphone; the field stays editable.
@@ -352,7 +833,7 @@ class MainWindow(QMainWindow):
         self._active_local_user_name = local_user_name
         self._teams_status.setText("Teams: etiquetas acústicas experimentales")
         self._teams_detail.setText(
-            "Si hay una llamada 1 a 1 abierta, los mensajes remotos llevarán el nombre del título de su ventana de Teams; si no, etiquetas acústicas pseudónimas que pueden confundir voces. El micrófono llevará el nombre indicado. Se capta todo lo que suena en la salida elegida, no solo Teams."
+            "En 1 a 1 intenta usar el título de Teams; en grupos muestra etiquetas acústicas. La salida elegida incluye otras aplicaciones."
         )
         self._session = LiveMicrophoneSession(
             device=device,
@@ -606,7 +1087,8 @@ class MainWindow(QMainWindow):
         self._chat_layout.insertWidget(insert_at, card)
         self._confirmed_message_count += 1
         self._message_count.setText(f"{self._confirmed_message_count} mensajes")
-        self._scroll.verticalScrollBar().setValue(self._scroll.verticalScrollBar().maximum())
+        self._sync_empty_state()
+        self._request_scroll_to_latest()
 
     def _upsert_hypothesis(
         self, source: AudioSource, text: str, utterance_id: int | None = None
@@ -620,7 +1102,12 @@ class MainWindow(QMainWindow):
                 # Same colour as that person's confirmed messages.
                 color_key = self._remote_participant or "Teams"
             card = HypothesisCard(
-                source, author, text, self._color_for_speaker(color_key), utterance_id
+                source,
+                author,
+                text,
+                self._color_for_speaker(color_key),
+                utterance_id,
+                color_key=color_key,
             )
             self._hypothesis_cards[source] = card
             self._chat_layout.insertWidget(self._chat_layout.count() - 1, card)
@@ -629,7 +1116,8 @@ class MainWindow(QMainWindow):
                 card.set_translation(None)  # a new emission must not show the previous translation
             card.set_text(text)
             card.utterance_id = utterance_id
-        self._scroll.verticalScrollBar().setValue(self._scroll.verticalScrollBar().maximum())
+        self._sync_empty_state()
+        self._request_scroll_to_latest()
 
     def _remove_hypothesis(self, source: AudioSource, utterance_id: int | None = None) -> None:
         card = self._hypothesis_cards.get(source)
@@ -641,11 +1129,41 @@ class MainWindow(QMainWindow):
         del self._hypothesis_cards[source]
         self._chat_layout.removeWidget(card)
         card.deleteLater()
+        self._sync_empty_state()
+
+    def _sync_empty_state(self) -> None:
+        self._chat.set_has_content(
+            self._confirmed_message_count > 0 or bool(self._hypothesis_cards)
+        )
+
+    def _scroll_to_latest(self) -> None:
+        scrollbar = self._scroll.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def _request_scroll_to_latest(self) -> None:
+        self._pending_scroll_to_latest = True
+        self._scroll_to_latest()
+        QTimer.singleShot(40, self._flush_pending_scroll_to_latest)
+
+    def _on_chat_scroll_range_changed(self, minimum: int, maximum: int) -> None:
+        if self._pending_scroll_to_latest:
+            self._scroll.verticalScrollBar().setValue(maximum)
+            self._pending_scroll_to_latest = False
+
+    def _flush_pending_scroll_to_latest(self) -> None:
+        if self._pending_scroll_to_latest:
+            self._scroll_to_latest()
+            self._pending_scroll_to_latest = False
 
     def _color_for_speaker(self, label: str) -> str:
         color = self._speaker_colors.get(label)
         if color is None:
-            color = _SPEAKER_CARD_COLORS[len(self._speaker_colors) % len(_SPEAKER_CARD_COLORS)]
+            palette = (
+                _SPEAKER_CARD_COLORS_DARK
+                if self._dark_mode
+                else _SPEAKER_CARD_COLORS_LIGHT
+            )
+            color = palette[len(self._speaker_colors) % len(palette)]
             self._speaker_colors[label] = color
         return color
 
@@ -659,6 +1177,7 @@ class MainWindow(QMainWindow):
         self._confirmed_message_count = 0
         self._speaker_colors.clear()
         self._hypothesis_cards.clear()
+        self._sync_empty_state()
 
     def _set_audio_level(self, source: AudioSource, rms: float, asr_submitted: bool) -> None:
         indicator = (
