@@ -19,6 +19,9 @@ dependencies = [
     "sherpa-onnx-core==1.13.8",
 ]
 
+[project.optional-dependencies]
+openvino-npu = ["openvino==2026.4.0"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

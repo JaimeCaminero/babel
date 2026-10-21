@@ -15,7 +15,7 @@ El ASR del prototipo usa NeMo-Speech.cpp v0.2.0 mediante su C ABI, dentro del pr
 - Una sonda efimera de process-loopback de 10 s observo muestras PCM no nulas en 997/997 paquetes, pero ninguna alcanzo magnitud 262 (aprox. RMS normalizado 0,008); no se confirmo habla. Una sesion integrada anterior de 20 s obtuvo cero hipotesis y cero mensajes finales. No se ha repetido una llamada real despues del ajuste estereo ni se ha validado ASR con voz de Teams.
 - Nombres (2026-10-20): en una llamada 1 a 1, los mensajes remotos llevan el nombre de la otra persona, leído del título de la ventana de llamada de Teams. El micrófono usa el nombre de tu cuenta de Windows, que puedes editar. En reuniones de grupo, o si el título no encaja con el formato esperado, se vuelve a las etiquetas acústicas.
 - El modelo de embeddings puede mostrar «Participante N» o «Voz sin clasificar». No son nombres de Teams y no separan con fiabilidad cada turno. En una repetición sintética, el primer mensaje corto quedó sin clasificar y el segundo recibió «Participante 1»; esto no prueba estabilidad. RF-05, la identificación automática con nombres reales, sigue bloqueada.
-- Esta build corre en CPU. OpenVINO/NPU no está implementado ni medido; el portátil de pruebas es un Core Ultra 7 255U y falta comprobar su driver NPU.
+- El ASR activo corre en CPU. Este branch añade un probe OpenVINO/NPU opt-in, aún no ejecutado en el Core Ultra 7 255U ni integrado con ASR; falta comprobar su driver NPU.
 
 ## Requisitos
 
